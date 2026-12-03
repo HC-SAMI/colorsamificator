@@ -13016,6 +13016,12 @@ const SPECTRO_ERRORS = {
   ERROR_LICENSE_EXPIRED: "The Nix SDK license has expired. Renew it with Nix and rebuild the app.",
   ERROR_NO_HOST: "Measuring needs the ColorSAMIficator Android app.",
 };
+// Connecting failed even after the app's retries: what usually fixes it.
+const SPECTRO_CONNECT_ERRORS = {
+  ERROR_INTERNAL: "Couldn't connect to the device (Bluetooth error, tried 3 times). Turn the device off and on, close the Nix Toolkit app if it's open (a device talks to one app at a time), and if the device is paired in Android's Bluetooth settings, unpair it there. Then connect again.",
+  ERROR_DROPPED_CONNECTION: "The connection kept dropping (tried 3 times). Bring the device closer, turn it off and on, then connect again.",
+  ERROR_TIMEOUT: "The device didn't answer (tried 3 times). Make sure it's on and close by, then connect again.",
+};
 const spectroErrorText = (e) => SPECTRO_ERRORS[e] || (e ? String(e).replace(/^ERROR_/, "").replace(/_/g, " ").toLowerCase().replace(/^./, (c) => c.toUpperCase()) : "Something went wrong.");
 // Spectral meta (who measured it, how) keyed by the 31-value array itself, so
 // the Spectral Response panel and a pin made from a reading can show it.
@@ -13397,6 +13403,7 @@ const spectroStore = (() => {
         set({ conn: "idle", device: null, busy: false, error: o.status && o.status !== "SUCCESS" ? spectroErrorText(o.status) : st.error });
         break;
       case "error": set({ error: spectroErrorText(o.error), scanning: false }); break;
+      case "connectRetry": set({ connectNote: `Trying again (${o.attempt} of ${o.of})…` }); break;
       case "battery": if (st.device) set({ device: { ...st.device, battery: o.level } }); break;
       case "extPower": if (st.device) set({ device: { ...st.device, extPower: !!o.on } }); break;
       default: break;
@@ -13457,13 +13464,14 @@ const spectroStore = (() => {
     stopScan: () => call("stopScan").catch(() => {}),
     connect: async (d) => {
       if (st.scanning) call("stopScan").catch(() => {});
-      set({ conn: "connecting", error: "" });
+      set({ conn: "connecting", error: "", connectNote: "" });
       try {
-        const r = await withPermission(() => call("connect", { address: d.id, name: d.name || "" }, 45000));
+        // the app tries up to 3 times, so allow for that
+        const r = await withPermission(() => call("connect", { address: d.id, name: d.name || "" }, 90000));
         const dev = r.device || st.device;
-        set({ conn: "connected", device: dev, remembered: { id: d.id, name: d.name || dev?.typeName || "Nix device", type: d.type || dev?.type || "" } });
+        set({ conn: "connected", device: dev, connectNote: "", remembered: { id: d.id, name: d.name || dev?.typeName || "Nix device", type: d.type || dev?.type || "" } });
 
-      } catch (e) { set({ conn: "idle", device: null, error: spectroErrorText(e) }); }
+      } catch (e) { set({ conn: "idle", device: null, connectNote: "", error: SPECTRO_CONNECT_ERRORS[e] || spectroErrorText(e) }); }
     },
     disconnect: () => { call("disconnect").catch(() => {}); set({ conn: "idle", device: null }); },
     forget: () => set({ remembered: null }),
@@ -14038,12 +14046,13 @@ const SpectroPanel = ({ onGo, onPin, onSave, brands, suggestedName, cursorSpectr
     s.host && !connected && React.createElement("div", { className: "flex flex-col gap-2" },
       s.remembered && React.createElement("div", { className: "flex items-center gap-2" },
         React.createElement("button", { className: btnMain, disabled: s.conn === "connecting", onClick: () => spectroStore.connect(s.remembered) },
-          s.conn === "connecting" ? "Connecting…" : `Reconnect ${s.remembered.name}`),
+          s.conn === "connecting" ? s.connectNote || "Connecting…" : `Reconnect ${s.remembered.name}`),
         React.createElement("button", { className: "text-[10px] text-slate-400 underline", onClick: spectroStore.forget }, "Forget")),
       React.createElement("div", { className: "flex items-center gap-2" },
         React.createElement("button", { className: s.remembered ? btnGhost : btnMain, disabled: s.conn === "connecting", onClick: s.scanning ? spectroStore.stopScan : spectroStore.scan },
           s.scanning ? "Stop scanning" : "Scan for devices"),
-        s.scanning && React.createElement("span", { className: "text-slate-400 animate-pulse" }, "Looking for Nix devices…")),
+        s.scanning && React.createElement("span", { className: "text-slate-400 animate-pulse" }, "Looking for Nix devices…"),
+        s.conn === "connecting" && !s.scanning && React.createElement("span", { className: "text-slate-500 animate-pulse", "data-connect-note": "" }, s.connectNote || "Connecting…")),
       s.devices.length > 0 && React.createElement("ul", { className: "flex flex-col divide-y divide-slate-100 dark:divide-neutral-800 rounded-md border border-slate-200 dark:border-neutral-700" },
         s.devices.map((d) => React.createElement("li", { key: d.id, className: "flex items-center gap-2 px-2.5 py-2" },
           React.createElement(SpectroSignal, { rssi: d.rssi }),
@@ -14214,7 +14223,8 @@ const PhoneScanScreen = ({ onGo, onSave, onAddToSave, brands, suggestedName }) =
         h("button", { type: "button", className: ghost, onClick: () => spectroStore.setSource("demo") }, "Practise with the demo device"))
       : h(React.Fragment, null,
         s.remembered && h("button", { type: "button", className: `${btn} bg-[#2B4032] text-[#F2E8DF]`, disabled: s.conn === "connecting", onClick: () => spectroStore.connect(s.remembered) },
-          s.conn === "connecting" ? "Connecting…" : `Reconnect ${s.remembered.name}`),
+          s.conn === "connecting" ? s.connectNote || "Connecting…" : `Reconnect ${s.remembered.name}`),
+        s.conn === "connecting" && !s.remembered && h("p", { className: "text-[14px] text-slate-600" }, s.connectNote || "Connecting…"),
         h("button", { type: "button", className: s.remembered ? ghost : `${btn} bg-[#2B4032] text-[#F2E8DF]`, disabled: s.conn === "connecting", onClick: s.scanning ? spectroStore.stopScan : spectroStore.scan },
           s.scanning ? "Stop looking" : "Find devices"),
         s.devices.map((d) => h("button", { key: d.id, type: "button", className: `${ghost} justify-between`, disabled: s.conn === "connecting", onClick: () => spectroStore.connect(d) },
