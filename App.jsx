@@ -14150,6 +14150,12 @@ const PhoneScanScreen = ({ onGo, onSave, onAddToSave, brands, suggestedName }) =
     prevBusy.current = s.busy; prevAdd.current = s.addTo;
   }, [s.busy, s.addTo, narrow]);
   useEscapeKey(open && narrow ? () => (saving ? setSaving(null) : settings ? setSettings(false) : setOpen(false)) : null);
+  // the scans scroll on their own, under the average; a new one scrolls into view
+  const listRef = useRef(null);
+  useEffect(() => {
+    const el = listRef.current;
+    if (el) el.scrollTop = el.scrollHeight;
+  }, [s.scans.length, open, saving]);
   if (!narrow || !open) return null;
   const h = React.createElement;
   const ses = s.session;
@@ -14234,8 +14240,8 @@ const PhoneScanScreen = ({ onGo, onSave, onAddToSave, brands, suggestedName }) =
   // the reading: large swatch and how settled it is
   const hero = shown && h(
     "button",
-    { type: "button", onClick: () => onGo && onGo(compound || last), title: "Make this the colour in hand", className: "w-full rounded-2xl overflow-hidden text-left ring-1 ring-black/10 block", "data-scan-hero": "" },
-    h("div", { className: "h-40", style: { background: shown.hex } }),
+    { type: "button", onClick: () => onGo && onGo(compound || last), title: "Make this the colour in hand", className: "w-full shrink-0 rounded-2xl overflow-hidden text-left ring-1 ring-black/10 block", "data-scan-hero": "" },
+    h("div", { className: `${ses && ses.n > 3 ? "h-28" : "h-40"} transition-[height]`, style: { background: shown.hex } }),
     h("div", { className: "flex items-center gap-2 flex-wrap px-4 py-3 bg-white dark:bg-neutral-900" },
       h("span", { className: "text-[17px] font-extrabold text-slate-900 dark:text-neutral-100", "data-average-count": "" }, ses ? (ses.n === 1 ? "1 scan" : `Average of ${ses.n} scans`) : "Last reading"),
       ses && ses.n >= 2 && h("span", { className: `text-[12px] font-bold uppercase tracking-wider px-2 py-0.5 rounded-full ${ses.stable ? "bg-emerald-100 text-emerald-800" : "bg-amber-100 text-amber-800"}`, "data-average-state": ses.stable ? "settled" : "moving" },
@@ -14301,10 +14307,13 @@ const PhoneScanScreen = ({ onGo, onSave, onAddToSave, brands, suggestedName }) =
         h("span", { className: "flex-1" }, s.error), h("button", { type: "button", onClick: spectroStore.clearError, "aria-label": "Dismiss", className: "w-9 h-9 flex items-center justify-center" }, h(Icon, { name: "x", className: "w-4 h-4" }))),
       h(
         "main",
-        { className: "flex-1 overflow-y-auto px-4 py-4 flex flex-col gap-4" },
+        { className: "flex-1 min-h-0 flex flex-col" },
         saving
-          ? h("div", { className: "csam-pop" }, h(SpectroSaveForm, { key: saving.id, reading: saving, brands, suggestedName, onSave: doSave, onCancel: () => setSaving(null) }))
-          : h(React.Fragment, null, connectBox, empty, hero, stats, list),
+          ? h("div", { className: "csam-pop flex-1 min-h-0 overflow-y-auto px-4 py-4" }, h(SpectroSaveForm, { key: saving.id, reading: saving, brands, suggestedName, onSave: doSave, onCancel: () => setSaving(null) }))
+          : h(React.Fragment, null,
+            // the average and its numbers stay put; with no scans yet this part scrolls
+            h("div", { className: `${list ? "shrink-0" : "flex-1 min-h-0 overflow-y-auto"} px-4 pt-4 ${list ? "pb-3" : "pb-4"} flex flex-col gap-4` }, connectBox, empty, hero, stats),
+            list && h("div", { ref: listRef, "data-scan-list": "", className: "flex-1 min-h-0 overflow-y-auto px-4 border-t border-slate-200 dark:border-neutral-800" }, list)),
       ),
       footer,
     ),
