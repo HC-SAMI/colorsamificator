@@ -627,6 +627,46 @@ const fastDeltaEOK = (L1, C1, H1, L2, C2, H2) => {
   const da = C1 * Math.cos(h1) - C2 * Math.cos(h2), db = C1 * Math.sin(h1) - C2 * Math.sin(h2), dL = L1 - L2;
   return Math.sqrt(dL * dL + da * da + db * db) * 100;
 };
+// ── Perceptual ΔE: how different two colours look, hue weighted ──
+// ΔE OK splits exactly into lightness, chroma and hue: ΔEok² = ΔL² + ΔC² + ΔH²,
+// with the hue difference measured as a distance, ΔH = 2·√(C₁C₂)·sin(Δh/2)
+// (≈ C·Δh: a degree of hue matters little near grey, more as colours get
+// vivid). The perceptual ΔE weights the three: hue ×2 by default, since a
+// shift in hue reads as "a different colour" where the same distance in
+// lightness or chroma reads as "a lighter / duller one" (the CIEDE2000 kH /
+// CMC l:c idea, here in OkLab). With every weight at 1 it is ΔE OK itself.
+// Scale: ×100 like ΔE OK, so the thresholds from "Too much color" (K. Cirkel,
+// 2026) apply directly: ~0.4 the median eye side by side, ~1.0 the median eye
+// with the colours apart, 2.0 the textbook JND (a 50% detection threshold).
+const DE_WEIGHT_KEY = "csam-de-weights";
+const DE_WEIGHT_DEFAULT = { hue: 2, light: 1, chroma: 1 };
+const deWeightStore = (() => {
+  let st = { ...DE_WEIGHT_DEFAULT };
+  try { const v = JSON.parse(localStorage.getItem(DE_WEIGHT_KEY) || "null"); if (v && typeof v === "object") st = { ...st, ...v }; } catch (e) {}
+  const subs = new Set();
+  return {
+    get: () => st,
+    set: (patch) => { st = { ...st, ...patch }; try { localStorage.setItem(DE_WEIGHT_KEY, JSON.stringify(st)); } catch (e) {} subs.forEach((fn) => fn(st)); },
+    subscribe: (fn) => (subs.add(fn), () => subs.delete(fn)),
+  };
+})();
+const useDeWeights = () => {
+  const [, force] = useState(0);
+  useEffect(() => deWeightStore.subscribe(() => force((x) => x + 1)), []);
+  return deWeightStore.get();
+};
+const perceptualDE = (L1, C1, H1, L2, C2, H2, w = deWeightStore.get()) => {
+  if (!isFinite(L1) || !isFinite(L2)) return NaN;
+  const c1 = Math.max(0, C1 || 0), c2 = Math.max(0, C2 || 0);
+  const dh = (((isNaN(H1) ? 0 : H1) - (isNaN(H2) ? 0 : H2)) * Math.PI) / 180;
+  const dL = (L1 - L2) * w.light, dC = (c1 - c2) * w.chroma, dH = 2 * Math.sqrt(c1 * c2) * Math.sin(dh / 2) * w.hue;
+  return 100 * Math.sqrt(dL * dL + dC * dC + dH * dH);
+};
+// the three parts on their own (ΔEok units ×100), for showing why two colours differ
+const perceptualDEParts = (L1, C1, H1, L2, C2, H2) => {
+  const c1 = Math.max(0, C1 || 0), c2 = Math.max(0, C2 || 0), dh = (((isNaN(H1) ? 0 : H1) - (isNaN(H2) ? 0 : H2)) * Math.PI) / 180;
+  return { L: 100 * Math.abs(L1 - L2), C: 100 * Math.abs(c1 - c2), H: 100 * Math.abs(2 * Math.sqrt(c1 * c2) * Math.sin(dh / 2)) };
+};
 // A commercial colour's OkLCH (and display hex), worked out once per record:
 // spectral data first, then stored L/C/H, then the hex.
 const FAST_ITEM_LCH = new WeakMap();
@@ -1183,7 +1223,7 @@ const MatchRow = ({ label, match, onSelectColor, setFullscreenImage, fmt }) => {
               "text-[9px] text-slate-500 dark:text-neutral-500 uppercase tracking-wider flex items-center gap-1.5",
           },
           label,
-          " \xB7 \u0394Eok ",
+          " \xB7 \u0394E ",
           fmt(match.d, 2),
           React.createElement(QualityBadge, { q: colourQualityOf(match) }),
           match.scanX && React.createElement("span", { className: "normal-case tracking-normal", "data-match-scans": "" },
@@ -1214,6 +1254,7 @@ const CommercialMatches = ({
   savedColors = {},
   targetLog = null,
 }) => {
+  const dew = useDeWeights(); // the perceptual ΔE weights, so rankings follow a change
   // Hooks must run on every render, so they stay above any early return.
   const [fullscreenImage, setFullscreenImage] = useState(null);
   const [maxDeltaE, setMaxDeltaE] = useState(1.0);
@@ -1252,7 +1293,7 @@ const CommercialMatches = ({
           const lch = fastItemLch(item);
           if (!lch) continue;
           const hexVal = lch.hex;
-          const d = fastDeltaEOK(cL, cC, cH, lch.L, lch.C, lch.H);
+          const d = perceptualDE(cL, cC, cH, lch.L, lch.C, lch.H, dew);
           // a colour with several scans: its scan closest to the target (or
           // to the target's scans) and how far the two ranges overlap
           let sx = null;
@@ -1261,7 +1302,7 @@ const CommercialMatches = ({
             if (sp && R) {
               const tg = targetSpread ? targetSpread.scans : [{ L: cL, C: cC, H: cH }];
               let near = Infinity;
-              tg.forEach((t) => sp.scans.forEach((s) => { const e = fastDeltaEOK(t.L, t.C, t.H, s.L, s.C, s.H); if (e < near) near = e; }));
+              tg.forEach((t) => sp.scans.forEach((s) => { const e = perceptualDE(t.L, t.C, t.H, s.L, s.C, s.H, dew); if (e < near) near = e; }));
               const TR = targetSpread ? spreadRegionOf(targetSpread) : null;
               const inMine = spreadShareIn(tg, R);
               sx = { n: sp.n, near, ov: TR ? (inMine + spreadShareIn(sp.scans, TR)) / 2 : inMine, point: !TR };
@@ -1343,6 +1384,7 @@ const CommercialMatches = ({
     rankBy,
     spreadBasis,
     targetSpread,
+    dew,
   ]);
 
   if (!crosshair) return null;
@@ -1410,6 +1452,7 @@ const CommercialMatches = ({
             key: id, type: "button", onClick: () => setRank(id), "aria-pressed": rankBy === id, title, "data-rank": id,
             className: `h-6 px-2 rounded-full text-[10px] font-semibold border ${rankBy === id ? "bg-slate-900 text-white border-slate-900 dark:bg-neutral-100 dark:text-neutral-900 dark:border-neutral-100" : "border-slate-200 dark:border-neutral-700 text-slate-600 dark:text-neutral-300 hover:border-slate-400"}`,
           }, label))),
+      React.createElement(DeWeightControl),
     ),
     filteredMatches
       ? React.createElement(
@@ -13945,6 +13988,7 @@ const SpectroQcScans = ({ rf, tgt, tol, avgDe }) => {
 };
 const spectroSigned = (v, d = 3) => (isFinite(v) ? `${v >= 0 ? "+" : "−"}${Math.abs(v).toFixed(d)}` : "–");
 const SpectroQC = ({ s, cursor, colorData }) => {
+  const dew = useDeWeights();
   const qc = s.qc;
   const latest = s.session ? spectroStore.compound() : s.readings[0] || null;
   const res = useMemo(() => spectroQcOf(qc.ref, qc.target), [qc.ref, qc.target]);
@@ -13979,10 +14023,18 @@ const SpectroQC = ({ s, cursor, colorData }) => {
             React.createElement("div", { className: "text-[10px] uppercase tracking-wider text-slate-500 font-bold" }, "ΔE00"),
             React.createElement("div", { className: `font-mono text-[22px] font-extrabold ${pass ? "text-emerald-800 dark:text-emerald-300" : "text-red-700 dark:text-red-300"}`, "data-qc-de00": "" }, res.de00.toFixed(2)),
             React.createElement("div", { className: "text-[10px] font-bold uppercase tracking-wider", "data-qc-verdict": "" }, pass ? `Pass · within ${qc.tol}` : `Fail · over ${qc.tol}`)),
-          React.createElement("div", { className: "rounded-lg px-2.5 py-2 bg-slate-50 dark:bg-neutral-800/60", title: "Euclidean distance in OKLab, ×100" },
-            React.createElement("div", { className: "text-[10px] uppercase tracking-wider text-slate-500 font-bold" }, "ΔEok"),
-            React.createElement("div", { className: "font-mono text-[22px] font-extrabold text-slate-800 dark:text-neutral-100", "data-qc-deok": "" }, res.deok.toFixed(2)),
-            React.createElement("div", { className: "text-[10px] text-slate-500" }, "OKLab ×100"))),
+          (() => {
+            // how different they look, hue weighted (the ranking measure); and
+            // CIEDE2000 with the same weights. The verdict stays on plain ΔE00.
+            const dp = perceptualDE(qc.ref.L, qc.ref.C, qc.ref.H, qc.target.L, qc.target.C, qc.target.H, dew);
+            let d00w = NaN;
+            try { if (res.labRef && res.labTgt) d00w = new Color("lab", res.labRef).deltaE(new Color("lab", res.labTgt), { method: "2000", kL: 1 / dew.light, kC: 1 / dew.chroma, kH: 1 / dew.hue }); } catch (e) {}
+            const word = closenessOf(dp);
+            return React.createElement("div", { className: "rounded-lg px-2.5 py-2 bg-slate-50 dark:bg-neutral-800/60", title: `Perceptual ΔE: OKLab distance ×100 with hue ×${dew.hue}. ΔEok ${res.deok.toFixed(2)} (unweighted); ΔE00 with hue ×${dew.hue}: ${isFinite(d00w) ? d00w.toFixed(2) : "–"}` },
+              React.createElement("div", { className: "text-[10px] uppercase tracking-wider text-slate-500 font-bold" }, `ΔE · hue ×${dew.hue}`),
+              React.createElement("div", { className: "font-mono text-[22px] font-extrabold text-slate-800 dark:text-neutral-100", "data-qc-deok": "", "data-qc-dep": "" }, dp.toFixed(2)),
+              React.createElement("div", { className: "text-[10px] text-slate-500" }, `${word ? word.word + " · " : ""}ΔEok ${res.deok.toFixed(2)}${isFinite(d00w) ? ` · ΔE00w ${d00w.toFixed(2)}` : ""}`));
+          })()),
         React.createElement("div", { className: "grid grid-cols-3 gap-2" },
           metric("ΔL", spectroSigned(res.dL), Math.abs(res.dL) < 0.0005 ? "same lightness" : res.dL > 0 ? "lighter" : "darker", "OkLCH lightness, target minus reference"),
           metric("ΔC", spectroSigned(res.dC), Math.abs(res.dC) < 0.0005 ? "same chroma" : res.dC > 0 ? "stronger" : "duller", "OkLCH chroma, target minus reference"),
@@ -15196,12 +15248,37 @@ const SW_TOUCH_BTN = "[@media(hover:none)]:w-9 [@media(hover:none)]:h-9 [@media(
 const SW_TOUCH_TICK = "[@media(hover:none)]:opacity-100 [@media(hover:none)]:p-2.5 [@media(hover:none)]:-m-1.5";
 const SW_TOUCH_BOX = "[@media(hover:none)]:!w-[22px] [@media(hover:none)]:!h-[22px] [@media(hover:none)]:!opacity-100";
 
+// How much more a difference in hue counts than the same distance in lightness
+// or chroma (the perceptual ΔE). 1× is plain ΔE OK.
+const DE_HUE_STEPS = [1, 1.5, 2, 3];
+const DeWeightControl = ({ label = "Hue ×" }) => {
+  const w = useDeWeights();
+  return React.createElement(
+    "div",
+    { className: "flex items-center gap-1.5 flex-wrap", "data-de-weight": "", title: "How much more a shift in hue counts than the same distance in lightness or chroma, when ranking matches and judging how close they are. 1× is plain ΔE OK." },
+    React.createElement("span", { className: "text-[10px] text-slate-500 w-12" }, label),
+    DE_HUE_STEPS.map((k) => React.createElement("button", {
+      key: k, type: "button", "aria-pressed": w.hue === k, "data-de-hue": k,
+      onClick: () => deWeightStore.set({ hue: k }),
+      className: `h-6 px-2 rounded-full text-[10px] font-semibold border ${w.hue === k ? "bg-slate-900 text-white border-slate-900 dark:bg-neutral-100 dark:text-neutral-900 dark:border-neutral-100" : "border-slate-200 dark:border-neutral-700 text-slate-600 dark:text-neutral-300"}`,
+    }, `${k}×`)),
+  );
+};
+
 // ── Closeness in words ────────────────────────────────────────────────────
-// ΔE OK ×100 as a 4-bar meter and a word: Twin < 1, Very close < 2,
-// Close < 3.5, Noticeable < 6, Different beyond.
+// The perceptual ΔE (×100) as a 4-bar meter and a word. The steps follow what
+// people actually see ("Too much color", K. Cirkel, 2026: ~94,000 players
+// comparing two swatches, ~13,000 finding the odd one in a 3×3 grid):
+//   Twin        < 0.4  below what the median eye sees even side by side
+//   Very close  < 1    below what the median eye sees with the colours apart
+//   Close       < 2    below the textbook just-noticeable difference
+//   Noticeable  < 4    seen by most people
+//   Different   beyond
+const CLOSENESS_STEPS = [[0.4, "Twin"], [1, "Very close"], [2, "Close"], [4, "Noticeable"]];
 const closenessOf = (d) => {
   if (!isFinite(d)) return null;
-  return d < 1 ? { word: "Twin", n: 4 } : d < 2 ? { word: "Very close", n: 3 } : d < 3.5 ? { word: "Close", n: 2 } : d < 6 ? { word: "Noticeable", n: 1 } : { word: "Different", n: 0 };
+  const i = CLOSENESS_STEPS.findIndex(([t]) => d < t);
+  return i < 0 ? { word: "Different", n: 0 } : { word: CLOSENESS_STEPS[i][1], n: 4 - i };
 };
 const ClosenessChip = ({ d, zoom = 1, className = "" }) => {
   const c = closenessOf(d);
@@ -15212,7 +15289,7 @@ const ClosenessChip = ({ d, zoom = 1, className = "" }) => {
     {
       className: `inline-flex items-center gap-1 rounded-full font-semibold whitespace-nowrap pointer-events-none ${className}`,
       style: { background: "rgba(251,247,242,.94)", color: "#010D00", fontSize: fs, padding: `${fs * 0.25}px ${fs * 0.7}px ${fs * 0.25}px ${fs * 0.5}px`, boxShadow: "0 1px 2px rgba(1,13,0,.15)" },
-      title: `${c.word} · ΔEok ${(+d).toFixed(2)}`,
+      title: `${c.word} · ΔE perceptual ${(+d).toFixed(2)} (hue ×${deWeightStore.get().hue})`,
     },
     React.createElement(
       "span",
@@ -16562,7 +16639,7 @@ ${item.erpCode}`,
                     setSortAsc(!sortAsc);
                   },
                 },
-                "\u0394Eok",
+                "\u0394E",
                 " ",
                 sortBy === "_d" &&
                   React.createElement(Icon, {
@@ -17227,6 +17304,7 @@ const ViewPinsInner = ({
   layout: extLayout = "table",
   cursorKey = "",
 }) => {
+  const dew = useDeWeights(); // the perceptual ΔE weights, so rankings follow a change
   // Sort, search and layout come from the shared toolbar. Tags are filtered
   // with the Filters builder's Tag field, like every other tab.
   const sortBy = globalSortBy !== undefined ? globalSortBy : "layer";
@@ -17355,7 +17433,7 @@ const ViewPinsInner = ({
     if (cursorKey) {
       const [cL, cC, cH] = cursorKey.split(",").map(Number);
       items = items.map((it) => {
-        const d = fastDeltaEOK(cL, cC, cH, it.L, it.C, it.H);
+        const d = perceptualDE(cL, cC, cH, it.L, it.C, it.H, dew);
         return { ...it, _d: isFinite(d) ? d : undefined };
       });
     }
@@ -17442,7 +17520,7 @@ const ViewPinsInner = ({
       if (valA === valB) return a.C - b.C;
       return sortAsc ? (valA < valB ? -1 : 1) : valB < valA ? -1 : 1;
     });
-  }, [filteredPinItems, sortBy, sortAsc, tagFilter, searchTerm, cursorKey]);
+  }, [filteredPinItems, sortBy, sortAsc, tagFilter, searchTerm, cursorKey, dew]);
   const sortedItems = useMultiSort("pins", sortedItemsBase, sortBy, sortAsc);
   const grp = useGrouping("pins", sortedItems);
   const fvT = useViewFields("pins", "table");
@@ -21491,6 +21569,7 @@ const PinIdentityPanel = ({ pin, colorData, currentName, onPatch, onRename }) =>
 };
 
 const App = () => {
+  const dew = useDeWeights(); // the perceptual ΔE weights, so rankings follow a change
   useDisplayGamut();
   const [theme, setTheme] = useState("light");
   const [activeTab, setActiveTab] = useState("db");
@@ -22420,7 +22499,7 @@ const App = () => {
           const decorated = list.map((c) => {
             const item = { ...c, brand, displayName: c.name || "" };
             if (item._d === undefined) {
-              item._d = fastDeltaEOK(scrubL, scrubC, scrubH, c.L, c.C, c.H);
+              item._d = perceptualDE(scrubL, scrubC, scrubH, c.L, c.C, c.H, dew);
             }
             return item;
           });
@@ -22451,6 +22530,7 @@ const App = () => {
     viewportRows,
     exploreFilterMode,
     viewportCtxDep,
+    dew,
   ]);
   // Match's commercial colours: its own brand visibility (every brand unless
   // switched off); its filter rows apply inside the list.
@@ -22974,7 +23054,7 @@ const App = () => {
           p.nameOverride ||
           p.name ||
           "";
-        const d = fastDeltaEOK(scrubL, scrubC, scrubH, p.L, p.C, p.H);
+        const d = perceptualDE(scrubL, scrubC, scrubH, p.L, p.C, p.H, dew);
         return { ...p, displayName: name, _d: isFinite(d) ? d : undefined };
       };
       const strip = (p) => {
@@ -23022,6 +23102,7 @@ const App = () => {
     viewportRows,
     exploreFilterMode,
     viewportCtxDep,
+    dew,
   ]);
   useEffect(() => {
     if (theme === "dark") document.documentElement.classList.add("dark");
@@ -25437,6 +25518,7 @@ const ViewDatabase = ({
   onOpenAveryModal,
   onMakeAnchors,
 }) => {
+  const dew = useDeWeights(); // the perceptual ΔE weights, so rankings follow a change
   useDisplayGamut();
   const matchMode = useMatchMode();
   const [anchorNote, setAnchorNote] = useState("");
@@ -25589,7 +25671,7 @@ const ViewDatabase = ({
       { id: "tactileTexture", label: "Tac. Tex", isNumeric: false },
       { id: "material", label: "Material", isNumeric: false },
       { id: "erpCode", label: "Web Link", isNumeric: false },
-      { id: "deltaE", label: "ΔEok", isNumeric: true },
+      { id: "deltaE", label: "ΔE", isNumeric: true },
       { id: "L", label: "L", isNumeric: true },
       { id: "C", label: "C", isNumeric: true },
       { id: "H", label: "H", isNumeric: true },
@@ -26022,7 +26104,7 @@ const ViewDatabase = ({
     if (crosshair) {
       const cL = crosshair.rawL, cC = crosshair.rawC, cH = crosshair.rawH;
       items.forEach((item) => {
-        const d = fastDeltaEOK(cL, cC, cH, item.L, item.C, item.H);
+        const d = perceptualDE(cL, cC, cH, item.L, item.C, item.H, dew);
         item._d = isFinite(d) ? d : undefined;
       });
     }
@@ -26178,6 +26260,7 @@ const ViewDatabase = ({
     brandFilter,
     crosshair,
     columnFilters,
+    dew,
   ]);
   const sortedItems = useMultiSort("db", sortedItemsBase, sortBy, sortAsc);
   const handleSaveEdit = (e) => {
@@ -26947,7 +27030,7 @@ const ViewDatabase = ({
                       className:
                         "text-emerald-500 font-bold mb-1 border-b border-emerald-500/20 pb-0.5",
                     },
-                    "\u0394Eok ",
+                    "\u0394E ",
                     item._d.toFixed(2),
                   ),
                 React.createElement("div", null, "L: ", item.L.toFixed(3)),
@@ -27019,7 +27102,7 @@ const ViewDatabase = ({
                 renderFilterHeader("tactileTexture", "Tac. Tex"),
                 renderFilterHeader("material", "Material"),
                 renderFilterHeader("erpCode", "Web Link", "w-40"),
-                renderFilterHeader("deltaE", "\u0394Eok", "w-20", true, true),
+                renderFilterHeader("deltaE", "\u0394E", "w-20", true, true),
                 renderFilterHeader("L", "L", "w-16", true, true),
                 renderFilterHeader("C", "C", "w-16", true, true),
                 renderFilterHeader("H", "H", "w-16", true, true),
@@ -27490,7 +27573,7 @@ const ViewDatabase = ({
                       name: "target",
                       className: "w-2.5 h-2.5",
                     }),
-                    " \u0394Eok",
+                    " \u0394E",
                     " ",
                     item._d.toFixed(2),
                   ),
