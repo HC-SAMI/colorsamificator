@@ -13518,9 +13518,11 @@ const spectroStore = (() => {
     },
     disconnect: () => { call("disconnect").catch(() => {}); set({ conn: "idle", device: null }); },
     forget: () => set({ remembered: null }),
+    // opt.shop: a single reading, outside any averaging session; opt.quiet:
+    // don't bring up the phone's scan screen (the Lab measures on its own page)
     measure: async (opt = {}) => {
       if (st.busy || st.conn !== "connected") return null;
-      set({ busy: true, error: "" });
+      set({ busy: true, busyQuiet: !!opt.quiet, error: "" });
       try {
         const dev = r0dev();
         const modes = dev && Array.isArray(dev.modes) && dev.modes.length ? dev.modes : SPECTRO_MODES;
@@ -14197,7 +14199,7 @@ const PhoneScanScreen = ({ onGo, onSave, onAddToSave, brands, suggestedName }) =
   // a scan starting, or scans added to a colour, bring it up
   const prevBusy = useRef(s.busy), prevAdd = useRef(s.addTo);
   useEffect(() => {
-    if (narrow && s.busy && !prevBusy.current) setOpen(true);
+    if (narrow && s.busy && !prevBusy.current && !s.busyQuiet) setOpen(true);
     if (narrow && s.addTo && s.addTo !== prevAdd.current) setOpen(true);
     prevBusy.current = s.busy; prevAdd.current = s.addTo;
   }, [s.busy, s.addTo, narrow]);
@@ -20271,7 +20273,7 @@ const ViewMixLab = ({ colorData }) => {
         sw(c.hex || mlHex(c.spectral), "w-5 h-5"), h("span", { className: "text-[12px] truncate" }, c.name), c.material && h("span", { className: "ml-auto text-[10px] text-slate-400" }, c.material)))),
     h("div", { className: "flex flex-wrap gap-2" },
       h("button", { className: btn, disabled: !latest, onClick: () => setTarget({ name: readingName(latest), spectral: latest.spectral.slice(), source: "scan" }) }, "Use latest scan"),
-      spectro.conn === "connected" && h("button", { className: btn, disabled: spectro.busy, onClick: async () => { const r = await spectroStore.measure(); if (r && mlOk(r.spectral)) setTarget({ name: readingName(r), spectral: r.spectral.slice(), source: "scan" }); } }, spectro.busy ? "Measuring…" : "Measure target"),
+      spectro.conn === "connected" && h("button", { className: btn, disabled: spectro.busy, onClick: async () => { const r = await spectroStore.measure({ shop: true, quiet: true }); if (r && mlOk(r.spectral)) setTarget({ name: readingName(r), spectral: r.spectral.slice(), source: "scan" }); } }, spectro.busy ? "Measuring…" : "Measure target"),
     ),
   );
 
@@ -20288,7 +20290,7 @@ const ViewMixLab = ({ colorData }) => {
       : h("div", { className: "text-[11px] text-amber-700 dark:text-amber-400" }, "Generic curve. Scan the actual board (3–5 spots across the grain) for a real prediction."),
     h("div", { className: "flex flex-wrap gap-2" },
       h("button", { className: btn, disabled: !latest, onClick: () => setSubScans([...subScans, { name: readingName(latest), spectral: latest.spectral.slice() }]) }, "Add latest scan"),
-      spectro.conn === "connected" && h("button", { className: btn, disabled: spectro.busy, onClick: async () => { const r = await spectroStore.measure(); if (r && mlOk(r.spectral)) setSubScans((p) => [...p, { name: readingName(r), spectral: r.spectral.slice() }]); } }, spectro.busy ? "Measuring…" : "Measure substrate"),
+      spectro.conn === "connected" && h("button", { className: btn, disabled: spectro.busy, onClick: async () => { const r = await spectroStore.measure({ shop: true, quiet: true }); if (r && mlOk(r.spectral)) setSubScans((p) => [...p, { name: readingName(r), spectral: r.spectral.slice() }]); } }, spectro.busy ? "Measuring…" : "Measure substrate"),
       subScans.length > 0 && h("button", { className: btn, onClick: () => setSubScans([]) }, "Clear scans")),
     Slider({ label: "Stain uptake (porosity)", value: uptake, min: 0.3, max: 2, step: 0.05, onChange: setUptake, fmt: (v) => `${v.toFixed(2)}×` }),
     Slider({ label: "Wet-out darkening (raw wood)", value: wetOut, min: 0, max: 1, step: 0.05, onChange: setWetOut, fmt: (v) => v.toFixed(2) }),
@@ -31462,6 +31464,7 @@ const AppUI = ({
               "absolute inset-0 md:inset-4 md:rounded-xl md:border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden md:shadow-sm flex flex-col",
           },
           (() => {
+            if (activeTab === "lab") return null; // the Lab has its own controls
             const isExplore = ["top", "chroma", "slice", "3d"].includes(activeTab);
             const isDb = activeTab === "db";
             const listTab = isDb || activeTab === "pins" || activeTab === "anchors";
@@ -32806,7 +32809,7 @@ const AppUI = ({
         className:
           "md:hidden flex items-start shrink-0 sticky bottom-0 border-t border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 order-last z-40 pb-[env(safe-area-inset-bottom)]",
       },
-      ...(() => { const d = renderDestinations("bar"); return [d[0], d[1], React.createElement(PhoneShutter, { key: "shutter", onPress: onTopMeasure }), d[2], d[3]]; })(),
+      ...(() => { const d = renderDestinations("bar"); return [d[0], d[1], React.createElement(PhoneShutter, { key: "shutter", onPress: onTopMeasure }), ...d.slice(2)]; })(),
     ),
     searchQuery &&
       ReactDOM.createPortal(
