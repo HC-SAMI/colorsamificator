@@ -19937,6 +19937,27 @@ const MIXLAB = (() => {
     S_("walnut", "Walnut", 1.0, 0.25, (l) => 0.04 + 0.2 * sig(l, 590, 60)),
   ];
 
+  // ── lightening the start: bleach, whitewash, white primer ──
+  // A translucent finish can only darken what's under it, so a lighter target
+  // needs a lighter start. Bleach takes colour out of the wood (scales its
+  // K/S down); a whitewash is a thin wiped coat of white in clear; a white
+  // primer hides the board altogether and seals it.
+  const PREPS = ["none", "bleach", "wash", "primer"];
+  const BLEACH_MAX = 0.85; // share of the wood's colour a bleach can remove
+  const WASH_MAX = 30; // µm of whitewash
+  const WASH_LOADING = 0.15; // titanium white in the whitewash, of dry film
+  const PRIMER = GENERIC_SUBSTRATES[0].scans[0], PRIMER_UPTAKE = GENERIC_SUBSTRATES[0].uptake;
+  const bleachR = (Rg, b) => Rg.map((r) => { const q = ((1 - r) * (1 - r)) / (2 * r) * (1 - b); return clamp01(1 + q - Math.sqrt(q * q + 2 * q)); });
+  const washKS = (sys) => { const bin = binderKS(sys.amber, sys.haze), w = GENERIC_COLOURANTS[0]; return { K: bin.K.map((k, i) => k + WASH_LOADING * w.K[i]), S: bin.S.map((v, i) => v + WASH_LOADING * w.S[i]) }; };
+  // bleach applications of a two-part wood bleach (each takes out about half)
+  const bleachCoats = (b) => Math.max(1, Math.ceil(Math.log(1 - Math.min(b, 0.99)) / Math.log(0.5) - 0.15));
+  const prepText = (sys) => {
+    if (sys.prep === "bleach" && sys.bleach > 0.01) return `Bleach first: two-part wood bleach, about ${Math.round(sys.bleach * 100)} % of the wood's colour out (${bleachCoats(sys.bleach)} application${bleachCoats(sys.bleach) > 1 ? "s" : ""}), neutralise and sand`;
+    if (sys.prep === "wash" && sys.wash > 0.5) return `Whitewash first: titanium white ${Math.round(WASH_LOADING * 100)} % in clear, about ${sys.wash.toFixed(0)} µm dry, wiped into the grain`;
+    if (sys.prep === "primer") return "White primer first: one opaque coat, sanded";
+    return "";
+  };
+
   // ── colour ──
   const labOf = (sp, ill = "D65", obs = 10, xyzFn) => {
     const xyz = xyzFn(sp, obs, ill), w = xyzFn(MIXLAB_WL.map(() => 1), obs, ill);
@@ -19973,10 +19994,13 @@ const MIXLAB = (() => {
     const bin = binderKS(sys.amber, sys.haze);
     const K = bin.K.slice(), S = bin.S.slice();
     colourants.forEach((c, j) => { const v = conc[j] || 0; if (v <= 0) return; for (let i = 0; i < N; i++) { K[i] += v * c.K[i]; S[i] += v * c.S[i]; } });
-    let Rg = toInternal(RgMeasured, geo, k1, k2);
-    const w = sys.wetOut || 0;
+    const primed = sys.prep === "primer";
+    let Rg = toInternal(primed ? PRIMER : RgMeasured, geo, k1, k2);
+    if (!primed && sys.prep === "bleach" && sys.bleach > 0) Rg = bleachR(Rg, sys.bleach);
+    const w = primed ? 0 : sys.wetOut || 0;
     if (w > 0) Rg = Rg.map((r) => clamp01(Math.pow(r, 1 + w)));
-    const X = Math.max(0, (sys.film || 0) * (sys.coats || 1) * (sys.uptake || 1));
+    if (!primed && sys.prep === "wash" && sys.wash > 0) { const ww = washKS(sys); Rg = layer(ww.K, ww.S, sys.wash, Rg); }
+    const X = Math.max(0, (sys.film || 0) * (sys.coats || 1) * (primed ? PRIMER_UPTAKE : sys.uptake || 1));
     let R = layer(K, S, X, Rg);
     if (sys.topcoat > 0) R = layer(bin.K, bin.S, sys.topcoat, R);
     return toMeasured(R, geo, k1, k2);
@@ -20030,8 +20054,11 @@ const MIXLAB = (() => {
       const meta = metaWeight > 0 ? (de00(tA, labOf(R, "A", obs, xyzFn)) + de00(tF, labOf(R, "F11", obs, xyzFn))) / 2 : 0;
       const tot = conc.reduce((t, v) => t + v, 0);
       const over = tot > maxLoading ? (tot - maxLoading) * 400 : 0;
-      return d + metaWeight * meta + over + tot * 0.5; // tiny nudge toward the leanest formula
+      // lightening costs work: only bleach or whitewash as much as it takes
+      const prep = (s.prep === "bleach" ? (s.bleach || 0) / BLEACH_MAX : 0) + (s.prep === "wash" ? (s.wash || 0) / WASH_MAX : 0);
+      return d + metaWeight * meta + over + tot * 0.5 + prep * 0.6; // tiny nudge toward the leanest formula
     };
+    const extra = [solveFilm && "film", sys.prep === "bleach" && "bleach", sys.prep === "wash" && "wash"].filter(Boolean);
     let best = null;
     const all = combos(pool.length, Math.min(maxColourants, pool.length));
     let done = 0, lastYield = Date.now();
@@ -20041,12 +20068,18 @@ const MIXLAB = (() => {
       const cols = idx.map((i) => pool[i]);
       const decode = (z) => {
         const conc = cols.map((_, j) => z[j] * z[j] * 0.01);
-        const s = solveFilm ? { ...sys, film: filmMin + (filmMax - filmMin) / (1 + Math.exp(-z[cols.length])) } : sys;
+        const s = extra.length ? { ...sys } : sys;
+        extra.forEach((k, i) => {
+          const v = 1 / (1 + Math.exp(-z[cols.length + i]));
+          if (k === "film") s.film = filmMin + (filmMax - filmMin) * v;
+          else if (k === "bleach") s.bleach = BLEACH_MAX * v;
+          else if (k === "wash") s.wash = WASH_MAX * v;
+        });
         return { conc, s };
       };
       const f = (z) => { const { conc, s } = decode(z); return objective(conc, cols, s); };
       const z0 = cols.map(() => Math.sqrt(100 * Math.min(0.02, maxLoading / cols.length)));
-      if (solveFilm) z0.push(0);
+      extra.forEach(() => z0.push(0));
       let r = nelderMead(f, z0, 0.6, 140 + 60 * z0.length);
       r = nelderMead(f, r.x, 0.2, 120 + 40 * z0.length);
       if (!best || r.f < best.f - 1e-9 || (Math.abs(r.f - best.f) < 0.02 && cols.length < best.cols.length)) {
@@ -20065,6 +20098,9 @@ const MIXLAB = (() => {
     const R = predict(conc, cols, Rg, sys);
     const tLab = labOf(targetMeasured, ill, obs, xyzFn), pLab = labOf(R, ill, obs, xyzFn);
     const sLab = labOf(Rg, ill, obs, xyzFn);
+    const prepared = predict([], [], Rg, { ...sys, film: 0, topcoat: 0 }); // the board once prepared and wetted, before colour
+    const pSubLab = labOf(prepared, ill, obs, xyzFn);
+    const prep = prepText(sys);
     const under = ["D65", "D50", "A", "F11", "F2"].map((k) => ({ ill: k, de: de00(labOf(targetMeasured, k, obs, xyzFn), labOf(R, k, obs, xyzFn)) }));
     const perScan = substrateScans.map((sc) => { const r = predict(conc, cols, sc, sys); return { R: r, de: de00(tLab, labOf(r, ill, obs, xyzFn)) }; });
     const tot = conc.reduce((t, v) => t + v, 0);
@@ -20075,7 +20111,10 @@ const MIXLAB = (() => {
     })).filter((r) => r.loading > 1e-5).sort((a, b) => b.loading - a.loading);
     const notes = [];
     const de = de00(tLab, pLab);
-    if (tLab[0] > sLab[0] + 1 && !cols.some((c) => c.kind === "opaque" && c.S[15] > 2)) notes.push({ level: "warn", text: `Target is lighter than the substrate (L* ${tLab[0].toFixed(1)} vs ${sLab[0].toFixed(1)}). A translucent finish can only darken, so it needs a white/opaque colourant, a bleach, or a primer.` });
+    if (tLab[0] > pSubLab[0] + 1 && !cols.some((c) => c.kind === "opaque" && c.S[15] > 2)) notes.push({ level: "warn", text: prep
+      ? `Target is lighter than the board even after preparing it (L* ${tLab[0].toFixed(1)} vs ${pSubLab[0].toFixed(1)}). Try a stronger way to lighten it (white primer) or an opaque finish.`
+      : `Target is lighter than the substrate (L* ${tLab[0].toFixed(1)} vs ${pSubLab[0].toFixed(1)}). A translucent finish can only darken, so lighten the board first (bleach, whitewash or white primer, in step 2) or use an opaque finish.` });
+    if (sys.prep === "primer") notes.push({ level: "info", text: "A white primer hides the grain and the board's own colour: the finish sits on the primer." });
     if (tot > maxLoading * 0.95) notes.push({ level: "warn", text: `Formula is at the loading limit (${(tot * 100).toFixed(1)} % of dry film). It's close to opaque, so a toner or paint system may suit better than a stain.` });
     const meta = Math.max(...under.filter((u) => u.ill !== ill).map((u) => u.de));
     if (meta > Math.max(1, de + 0.8)) notes.push({ level: "warn", text: `Metameric: matches under ${ill} but drifts to ΔE00 ${meta.toFixed(2)} under another light. Check it under the showroom lighting.` });
@@ -20085,7 +20124,7 @@ const MIXLAB = (() => {
     }
     if (de > tolerance) notes.push({ level: "warn", text: `Best formula misses the target by ΔE00 ${de.toFixed(2)} (tolerance ${tolerance}). Try enabling more colourants, solving the film build, or a different finish system.` });
     if (cols.some((c) => c.generic)) notes.push({ level: "info", text: "Uses generic colourant data. Calibrate your actual colourants from drawdowns before mixing production batches." });
-    return { R, Rg, tLab, pLab, sLab, de, under, perScan, rows, cols, conc, sys, totalLoading: tot, notes };
+    return { R, Rg, prepared, prep, tLab, pLab, sLab, de, under, perScan, rows, cols, conc, sys, totalLoading: tot, notes };
   };
 
   // ── robustness: Monte Carlo over process variance ──
@@ -20127,7 +20166,7 @@ const MIXLAB = (() => {
     return { K: K.map((v) => +v.toFixed(6)), S: S.map((v) => +v.toFixed(6)), contrast, hiding: contrast > 0.98 };
   };
 
-  return { GENERIC_COLOURANTS, GENERIC_SUBSTRATES, predict, solve, evaluate, monteCarlo, calibrate, labOf, de00, meanSpectrum, rInf, toInternal, toMeasured, layer, binderKS };
+  return { PREPS, prepText, GENERIC_COLOURANTS, GENERIC_SUBSTRATES, predict, solve, evaluate, monteCarlo, calibrate, labOf, de00, meanSpectrum, rInf, toInternal, toMeasured, layer, binderKS };
 })();
 
 // ── Stain & Paint Lab view ────────────────────────────────────────────────
@@ -20190,7 +20229,9 @@ const ViewMixLab = ({ colorData, inHand = null }) => {
   const [variance, setVariance] = useState(saved.variance || { strength: 0.05, film: 0.1, uptake: 0.1 });
   const [custom, setCustom] = useState(saved.custom || []); // calibrated colourants
   const [disabled, setDisabled] = useState(saved.disabled || []); // colourant ids switched off
+  const [prepMode, setPrepMode] = useState(saved.prepMode || "auto"); // auto | none | bleach | wash | primer
   const [libQuery, setLibQuery] = useState("");
+  const [subQuery, setSubQuery] = useState("");
   const [result, setResult] = useState(null);
   const [mc, setMc] = useState(null);
   const [busy, setBusy] = useState(0);
@@ -20199,8 +20240,8 @@ const ViewMixLab = ({ colorData, inHand = null }) => {
   const [msg, setMsg] = useState("");
 
   useEffect(() => {
-    try { localStorage.setItem(MIXLAB_KEY, JSON.stringify({ target, subPreset, subScans, uptake, wetOut, systemId, sys, opts, variance, custom, disabled })); } catch (e) {}
-  }, [target, subPreset, subScans, uptake, wetOut, systemId, sys, opts, variance, custom, disabled]);
+    try { localStorage.setItem(MIXLAB_KEY, JSON.stringify({ target, subPreset, subScans, uptake, wetOut, systemId, sys, opts, variance, custom, disabled, prepMode })); } catch (e) {}
+  }, [target, subPreset, subScans, uptake, wetOut, systemId, sys, opts, variance, custom, disabled, prepMode]);
 
   const system = MIXLAB_SYSTEMS[systemId] || MIXLAB_SYSTEMS.stain;
   // on: ticked by you; fits: the finish system can carry it; enabled: both
@@ -20223,11 +20264,13 @@ const ViewMixLab = ({ colorData, inHand = null }) => {
     }));
     return out;
   }, [colorData]);
-  const libHits = useMemo(() => {
-    const q = libQuery.trim().toLowerCase();
+  const searchLib = (query) => {
+    const q = query.trim().toLowerCase();
     if (!q) return [];
     return library.filter((c) => (c.name + " " + c.material).toLowerCase().includes(q)).slice(0, 30);
-  }, [library, libQuery]);
+  };
+  const libHits = useMemo(() => searchLib(libQuery), [library, libQuery]); // eslint-disable-line
+  const subHits = useMemo(() => searchLib(subQuery), [library, subQuery]); // eslint-disable-line
   const readings = (spectro.readings || []).filter((r) => mlOk(r.spectral));
   const latest = spectro.latest && mlOk(spectro.latest.spectral) ? spectro.latest : readings[0] || null;
   const readingName = (r) => `Scan ${new Date(r.at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}${r.scans > 1 ? ` (avg ${r.scans})` : ""}`;
@@ -20247,7 +20290,17 @@ const ViewMixLab = ({ colorData, inHand = null }) => {
     if (!target || !scans.length) return;
     setBusy(0.01); setResult(null); setMc(null); setTweak(null); setMsg("");
     try {
-      const r = usable.length ? await MIXLAB.solve(target.spectral, scans, colourants, fullSys, evalOpts, (p) => setBusy(Math.max(0.01, p))) : null;
+      // Auto: straight onto the board first; only if that misses, try
+      // bleach, whitewash and white primer, and keep the least work that
+      // gets close to the best of them
+      const tries = prepMode === "auto" ? ["none", "bleach", "wash", "primer"] : [prepMode];
+      const effort = { none: 0, bleach: 0.15, wash: 0.25, primer: 0.4 };
+      let r = null;
+      if (usable.length) for (let i = 0; i < tries.length; i++) {
+        const got = await MIXLAB.solve(target.spectral, scans, colourants, { ...fullSys, prep: tries[i] }, evalOpts, (p) => setBusy(Math.max(0.01, (i + p) / tries.length)));
+        if (got && (!r || got.de + effort[tries[i]] < r.de + effort[r.sys.prep || "none"])) r = got;
+        if (prepMode === "auto" && i === 0 && r && r.de <= opts.tolerance) break; // close enough as it is
+      }
       if (!r) { setMsg(`None of your colourants suit a ${system.label.toLowerCase()}. Tick more in step 3, or pick another finish.`); setBusy(0); return; }
       setResult({ ...r, systemId });
       setTweak(r.conc.slice());
@@ -20268,6 +20321,7 @@ const ViewMixLab = ({ colorData, inHand = null }) => {
       `ColorSAMIficator Lab · ${(MIXLAB_SYSTEMS[live.systemId] || system).label}`,
       `Target: ${target.name}`,
       `Substrate: ${subScans.length ? `${subScans.length} scan(s)` : preset ? preset.name + " (generic)" : ""}`,
+      ...(live.prep ? [live.prep] : []),
       `Film ${(+live.sys.film).toFixed(0)} µm × ${live.sys.coats} coat(s), topcoat ${live.sys.topcoat} µm, volume solids ${(opts.volumeSolids * 100).toFixed(0)} %`,
       "",
       ...live.rows.map((r) => `${r.name} (${r.ci}): ${(r.loading * 100).toFixed(2)} % of dry film · ${r.parts.toFixed(1)} parts · ${r.gPerL.toFixed(1)} g/L`),
@@ -20326,11 +20380,28 @@ const ViewMixLab = ({ colorData, inHand = null }) => {
           h("div", { className: small }, `Using ${subScans.length} scan${subScans.length > 1 ? "s" : ""} of your board. The buttons above only set how it takes the finish.`),
           subScans.map((s, i) => h("div", { key: i, className: "flex items-center gap-2" }, sw(mlHex(s.spectral), "w-5 h-5"), h("span", { className: "text-[12px] truncate flex-1" }, s.name),
             h("button", { className: "text-[11px] text-slate-400 hover:text-red-500", onClick: () => setSubScans(subScans.filter((_, j) => j !== i)) }, "Remove"))))
-      : h("div", { className: "text-[11px] text-amber-700 dark:text-amber-400" }, "Generic board. Scan yours in 3–5 spots for a real prediction."),
+      : h("div", { className: "text-[11px] text-amber-700 dark:text-amber-400" }, "Generic board. Pick or scan yours (3–5 spots) for a real prediction."),
+    h("input", { className: field, placeholder: `Or pick a board from ${library.length} scanned colours…`, value: subQuery, onChange: (e) => setSubQuery(e.target.value) }),
+    subHits.length > 0 && h("div", { className: "max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-neutral-800 border border-slate-200 dark:border-neutral-800 rounded-md" },
+      subHits.map((c) => h("button", { key: c.key, className: "w-full flex items-center gap-2 px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-neutral-800", onClick: () => { setSubScans([...subScans, { name: c.name, spectral: c.spectral.slice() }]); setSubQuery(""); } },
+        sw(c.hex || mlHex(c.spectral), "w-5 h-5"), h("span", { className: "text-[12px] truncate" }, c.name), c.material && h("span", { className: "ml-auto text-[10px] text-slate-400" }, c.material)))),
     h("div", { className: "flex flex-wrap gap-2" },
-      latest && h("button", { className: btn, onClick: () => setSubScans([...subScans, { name: readingName(latest), spectral: latest.spectral.slice() }]) }, "Add latest scan"),
+      inHand && mlOk(inHand.spectral) && h("button", { className: btn, onClick: () => setSubScans([...subScans, { name: inHand.name || "Colour in hand", spectral: inHand.spectral.map(Number) }]) }, "Colour in hand"),
+      latest && h("button", { className: btn, onClick: () => setSubScans([...subScans, { name: readingName(latest), spectral: latest.spectral.slice() }]) }, "Latest scan"),
       spectro.conn === "connected" && h("button", { className: btn, disabled: spectro.busy, onClick: async () => { const r = await spectroStore.measure({ shop: true, quiet: true }); if (r && mlOk(r.spectral)) setSubScans((p) => [...p, { name: readingName(r), spectral: r.spectral.slice() }]); } }, spectro.busy ? "Measuring…" : "Measure board"),
       subScans.length > 0 && h("button", { className: btn, onClick: () => setSubScans([]) }, "Clear scans")),
+    h("div", { className: "space-y-1.5 pt-1" },
+      h("div", { className: "text-[12px] font-semibold" }, "Lighten it first?"),
+      h("div", { className: "flex flex-wrap gap-1.5" },
+        [["auto", "When needed"], ["none", "No"], ["bleach", "Bleach"], ["wash", "Whitewash"], ["primer", "White primer"]].map(([id, label]) =>
+          h("button", { key: id, className: prepMode === id ? btnOn : btn, onClick: () => setPrepMode(id) }, label))),
+      h("div", { className: small }, {
+        auto: "A stain can only darken the board. For a lighter target the solver also tries bleach, whitewash and white primer, and keeps the least work that gets there.",
+        none: "Straight onto the board.",
+        bleach: "Two-part wood bleach takes colour out of the wood; the solver works out how much.",
+        wash: "A thin wiped coat of white in clear lightens the board but keeps the grain; the solver works out how thick.",
+        primer: "An opaque white primer hides the board altogether; the finish sits on the primer.",
+      }[prepMode])),
     Fold("Porosity and wet-out", [
       Slider({ key: "u", label: "Stain uptake (porosity)", value: uptake, min: 0.3, max: 2, step: 0.05, onChange: setUptake, fmt: (v) => `${v.toFixed(2)}×` }),
       Slider({ key: "w", label: "Wet-out darkening (raw wood)", value: wetOut, min: 0, max: 1, step: 0.05, onChange: setWetOut, fmt: (v) => v.toFixed(2) }),
@@ -20420,7 +20491,7 @@ const ViewMixLab = ({ colorData, inHand = null }) => {
   const solveCard = h("div", { className: card },
     step(5, "Solve"),
     h("button", { className: `${btnOn} w-full h-11 text-[14px]`, disabled: !target || !scans.length || busy > 0, onClick: run }, busy > 0 ? `Solving… ${Math.round(busy * 100)} %` : "Solve formula"),
-    h("div", { className: small }, !target ? "Choose a target colour first (step 1)." : `${usable.length} colourants, up to ${opts.maxColourants} per formula, as a ${system.label.toLowerCase()} over ${subScans.length ? `${subScans.length} board scan(s)` : preset?.name}.`),
+    h("div", { className: small }, !target ? "Choose a target colour first (step 1)." : `${usable.length} colourants, up to ${opts.maxColourants} per formula, as a ${system.label.toLowerCase()} over ${subScans.length ? `${subScans.length} board scan(s)` : preset?.name}${prepMode === "auto" ? "" : prepMode === "none" ? ", not lightened" : `, ${{ bleach: "bleached", wash: "whitewashed", primer: "white primed" }[prepMode]} first`}.`),
     msg && h("div", { className: "text-[12px] text-amber-700 dark:text-amber-400" }, msg),
     r && h("div", { className: "space-y-2.5 pt-2 border-t border-slate-100 dark:border-neutral-800" },
       h("div", { className: "flex items-center gap-3" },
@@ -20433,6 +20504,8 @@ const ViewMixLab = ({ colorData, inHand = null }) => {
       h("div", { className: "flex items-center justify-between" },
         h("div", { className: small }, `${(MIXLAB_SYSTEMS[r.systemId] || system).label} · ${(+r.sys.film).toFixed(0)} µm × ${r.sys.coats}${r.sys.topcoat ? ` + ${r.sys.topcoat} µm clear` : ""}`),
         h("button", { className: btn, onClick: () => { try { navigator.clipboard.writeText(formulaText()); setMsg("Formula copied."); } catch (e) {} } }, "Copy")),
+      r.prep && h("div", { className: "flex items-start gap-2 text-[12px] p-2 rounded-md bg-slate-100 dark:bg-neutral-800" },
+        sw(mlHex(r.prepared), "w-4 h-4 mt-0.5"), h("span", null, r.prep)),
       h("div", { className: "divide-y divide-slate-100 dark:divide-neutral-800" },
         r.rows.map((row) => { const c = r.cols.find((x) => x.id === row.id); return h("div", { key: row.id, className: "flex items-center gap-2 py-1.5 text-[12px]" },
           sw(mlHex(MIXLAB.rInf(c.K, c.S)), "w-4 h-4"), h("span", { className: "flex-1 truncate" }, row.name),
@@ -20440,7 +20513,7 @@ const ViewMixLab = ({ colorData, inHand = null }) => {
       warnings.length > 0 && h("div", { className: "text-[11px] text-amber-700 dark:text-amber-400" }, warnings[0].text, warnings.length > 1 ? ` (+${warnings.length - 1} more in the details)` : ""),
       Fold(`Details: dosing, lighting, robustness, spectrum${r.notes.length ? `, ${r.notes.length} note${r.notes.length > 1 ? "s" : ""}` : ""}`, [
         h("div", { key: "sw", className: "grid grid-cols-3 gap-2" },
-          [["Target", target.spectral], ["Predicted", r.R], ["Substrate", r.Rg]].map(([lbl, sp]) => h("div", { key: lbl },
+          [["Target", target.spectral], ["Predicted", r.R], r.prep ? ["Board, prepared", r.prepared] : ["Substrate", r.Rg]].map(([lbl, sp]) => h("div", { key: lbl },
             h("div", { className: "h-14 rounded-lg border border-slate-200 dark:border-neutral-700", style: { background: mlHex(sp) } }),
             h("div", { className: "text-[11px] font-semibold mt-1" }, lbl), h("div", { className: "font-mono text-[9px] text-slate-500" }, mlLabText(MIXLAB.labOf(sp, opts.ill, opts.obs, calculateXYZFromSpectral)))))),
         h("div", { key: "dose" },
