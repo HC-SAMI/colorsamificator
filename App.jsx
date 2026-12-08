@@ -20132,11 +20132,30 @@ const MIXLAB = (() => {
 
 // ── Stain & Paint Lab view ────────────────────────────────────────────────
 const MIXLAB_KEY = "csam-mixlab";
+// allow: which colourants a system can carry. A penetrating stain or a toner
+// has to stay see-through, so only transparent colourants (no white, no
+// opaque oxides); a semi-transparent stain takes earth oxides but no white;
+// paint takes anything.
 const MIXLAB_SYSTEMS = {
-  stain: { label: "Penetrating stain", film: 12, coats: 1, topcoat: 25, maxLoading: 0.08 },
-  toner: { label: "Toner / glaze", film: 10, coats: 2, topcoat: 25, maxLoading: 0.12 },
-  semi: { label: "Semi-transparent", film: 20, coats: 2, topcoat: 0, maxLoading: 0.2 },
-  paint: { label: "Opaque paint", film: 35, coats: 2, topcoat: 0, maxLoading: 0.35 },
+  stain: { label: "Penetrating stain", film: 12, coats: 1, topcoat: 25, maxLoading: 0.08, allow: "transparent", note: "Transparent colourants only: no white, no opaque oxides." },
+  toner: { label: "Toner / glaze", film: 10, coats: 2, topcoat: 25, maxLoading: 0.12, allow: "transparent", note: "Transparent colourants only: no white, no opaque oxides." },
+  semi: { label: "Semi-transparent", film: 20, coats: 2, topcoat: 0, maxLoading: 0.2, allow: "no-white", note: "Transparent colourants and earth oxides, no white." },
+  paint: { label: "Opaque paint", film: 35, coats: 2, topcoat: 0, maxLoading: 0.35, allow: "all", note: "Any colourant, white included." },
+};
+// how a colourant behaves in a film, from its kind or (calibrated ones) its
+// measured scattering: transparent, opaque, or white (opaque and light)
+const mlOpacity = (c) => {
+  const n = c.S.length, s = c.S.reduce((t, v) => t + v, 0) / n;
+  const opaque = c.kind === "opaque" || (c.kind !== "transparent" && s > 0.5);
+  if (!opaque) return "transparent";
+  const r = MIXLAB.rInf(c.K, c.S), mean = r.reduce((t, v) => t + v, 0) / n;
+  return mean > 0.7 ? "white" : "opaque";
+};
+const mlFits = (c, system) => {
+  const allow = (system && system.allow) || "all";
+  if (allow === "all") return true;
+  const o = mlOpacity(c);
+  return allow === "transparent" ? o === "transparent" : o !== "white";
 };
 const mlHex = (sp) => { try { const it = fastItemLch({ spectral: sp }); return (it && it.hex) || "#cccccc"; } catch (e) { return "#cccccc"; } };
 const mlOk = (sp) => Array.isArray(sp) && sp.length === MIXLAB_WL.length && sp.every((v) => isFinite(+v));
@@ -20153,9 +20172,10 @@ const MixLabCurves = ({ series }) => {
   );
 };
 
-// compact: in the Palette tab of the side panel (one column); inHand: the
-// colour in hand ({ name, spectral }) to offer as the target
-const ViewMixLab = ({ colorData, compact = false, inHand = null }) => {
+// The Lab lives in the Palette tab of the side panel: one column, in the
+// order you'd work: target, substrate, colourants, finish system, solve.
+// Everything a first pass doesn't need is folded away.
+const ViewMixLab = ({ colorData, inHand = null }) => {
   const h = React.createElement;
   const spectro = useSpectro();
   const saved = useMemo(mlLoad, []);
@@ -20182,7 +20202,13 @@ const ViewMixLab = ({ colorData, compact = false, inHand = null }) => {
     try { localStorage.setItem(MIXLAB_KEY, JSON.stringify({ target, subPreset, subScans, uptake, wetOut, systemId, sys, opts, variance, custom, disabled })); } catch (e) {}
   }, [target, subPreset, subScans, uptake, wetOut, systemId, sys, opts, variance, custom, disabled]);
 
-  const colourants = useMemo(() => [...MIXLAB.GENERIC_COLOURANTS, ...custom].map((c) => ({ ...c, enabled: !disabled.includes(c.id) })), [custom, disabled]);
+  const system = MIXLAB_SYSTEMS[systemId] || MIXLAB_SYSTEMS.stain;
+  // on: ticked by you; fits: the finish system can carry it; enabled: both
+  const colourants = useMemo(() => [...MIXLAB.GENERIC_COLOURANTS, ...custom].map((c) => {
+    const on = !disabled.includes(c.id), fits = mlFits(c, system);
+    return { ...c, on, fits, enabled: on && fits };
+  }), [custom, disabled, systemId]); // eslint-disable-line
+  const usable = colourants.filter((c) => c.enabled);
   const preset = MIXLAB.GENERIC_SUBSTRATES.find((s) => s.id === subPreset);
   const scans = subScans.length ? subScans.map((s) => s.spectral) : preset ? preset.scans : [];
   const fullSys = { ...sys, uptake, wetOut };
@@ -20221,9 +20247,9 @@ const ViewMixLab = ({ colorData, compact = false, inHand = null }) => {
     if (!target || !scans.length) return;
     setBusy(0.01); setResult(null); setMc(null); setTweak(null); setMsg("");
     try {
-      const r = await MIXLAB.solve(target.spectral, scans, colourants, fullSys, evalOpts, (p) => setBusy(Math.max(0.01, p)));
-      if (!r) { setMsg("No colourants are switched on."); setBusy(0); return; }
-      setResult(r);
+      const r = usable.length ? await MIXLAB.solve(target.spectral, scans, colourants, fullSys, evalOpts, (p) => setBusy(Math.max(0.01, p))) : null;
+      if (!r) { setMsg(`None of your colourants suit a ${system.label.toLowerCase()}. Tick more in step 3, or pick another finish.`); setBusy(0); return; }
+      setResult({ ...r, systemId });
       setTweak(r.conc.slice());
       setMc(MIXLAB.monteCarlo(r, target.spectral, scans, variance, evalOpts));
     } catch (e) { setMsg(`Couldn't solve: ${e && e.message ? e.message : e}`); }
@@ -20232,14 +20258,14 @@ const ViewMixLab = ({ colorData, compact = false, inHand = null }) => {
   // live re-evaluation as concentrations are nudged
   const live = useMemo(() => {
     if (!result || !tweak || !target) return result;
-    return MIXLAB.evaluate(target.spectral, scans, result.cols, tweak, result.sys, evalOpts);
+    return { ...MIXLAB.evaluate(target.spectral, scans, result.cols, tweak, result.sys, evalOpts), systemId: result.systemId };
   }, [result, tweak]); // eslint-disable-line
   const reMc = () => { if (live) setMc(MIXLAB.monteCarlo(live, target.spectral, scans, variance, evalOpts)); };
 
   const formulaText = () => {
     if (!live) return "";
     const lines = [
-      `ColorSAMIficator Lab · ${MIXLAB_SYSTEMS[systemId].label}`,
+      `ColorSAMIficator Lab · ${(MIXLAB_SYSTEMS[live.systemId] || system).label}`,
       `Target: ${target.name}`,
       `Substrate: ${subScans.length ? `${subScans.length} scan(s)` : preset ? preset.name + " (generic)" : ""}`,
       `Film ${(+live.sys.film).toFixed(0)} µm × ${live.sys.coats} coat(s), topcoat ${live.sys.topcoat} µm, volume solids ${(opts.volumeSolids * 100).toFixed(0)} %`,
@@ -20252,90 +20278,68 @@ const ViewMixLab = ({ colorData, compact = false, inHand = null }) => {
   };
 
   // ── styles ──
-  const card = compact
-    ? "rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-3 space-y-3"
-    : "rounded-xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 space-y-3";
+  const card = "rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-3 space-y-2.5";
   const head = "text-[11px] font-bold uppercase tracking-widest text-slate-500";
   const btn = "h-8 px-3 rounded-md border border-slate-200 dark:border-neutral-700 text-[12px] font-semibold hover:border-sky-500 disabled:opacity-40";
   const btnOn = "h-8 px-3 rounded-md bg-sky-500 text-white text-[12px] font-semibold hover:bg-sky-600 disabled:opacity-40";
   const field = "w-full h-8 px-2.5 rounded-md border border-slate-200 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-[12px] focus:outline-none focus:ring-1 focus:ring-sky-500";
   const small = "text-[11px] text-slate-500";
   const sw = (hex, cls = "w-10 h-10") => h("span", { className: `${cls} rounded-md border border-slate-200 dark:border-neutral-700 shrink-0 inline-block`, style: { background: hex } });
-
-  const Slider = ({ label, value, min, max, step, onChange, fmt }) =>
-    h("label", { className: "block" },
+  const step = (n, title, aside) => h("div", { className: "flex items-center justify-between gap-2" }, h("div", { className: head }, `${n} · ${title}`), aside || null);
+  // a folded section: native <details>, so it keeps its own open state
+  const Fold = (title, body, extra = {}) =>
+    h("details", { className: "group", ...extra },
+      h("summary", { className: "list-none [&::-webkit-details-marker]:hidden cursor-pointer select-none flex items-center gap-1.5 min-h-[32px] text-[12px] font-semibold text-slate-500 hover:text-slate-800 dark:hover:text-neutral-200" },
+        h("span", { className: "inline-block transition-transform group-open:rotate-90 text-[10px]" }, "▶"), title),
+      h("div", { className: "space-y-3 pt-2" }, body));
+  const Slider = ({ label, value, min, max, step: st, onChange, fmt }) =>
+    h("label", { key: label, className: "block" },
       h("div", { className: "flex justify-between text-[11px]" }, h("span", { className: "text-slate-600" }, label), h("span", { className: "font-mono text-slate-500" }, fmt ? fmt(value) : value)),
-      h("input", { type: "range", min, max, step, value, onChange: (e) => onChange(+e.target.value), className: "w-full accent-sky-500" }));
+      h("input", { type: "range", min, max, step: st, value, onChange: (e) => onChange(+e.target.value), className: "w-full accent-sky-500" }));
+  const pct = (v) => `${(v * 100).toFixed(0)} %`;
 
   // ── 1. target ──
   const targetCard = h("div", { className: card },
-    h("div", { className: head }, "1 · Target colour"),
+    step(1, "Target colour"),
     target
-      ? h("div", { className: "flex items-center gap-3" }, sw(mlHex(target.spectral), "w-12 h-12"),
-          h("div", { className: "min-w-0" }, h("div", { className: "text-[13px] font-semibold truncate" }, target.name), h("div", { className: "font-mono text-[10px] text-slate-500" }, mlLabText(MIXLAB.labOf(target.spectral, opts.ill, opts.obs, calculateXYZFromSpectral)))))
-      : h("div", { className: small }, "Pick a scanned colour from your library, or scan the control sample."),
+      ? h("div", { className: "flex items-center gap-3" }, sw(mlHex(target.spectral), "w-11 h-11"),
+          h("div", { className: "min-w-0 flex-1" }, h("div", { className: "text-[13px] font-semibold truncate" }, target.name), h("div", { className: "font-mono text-[10px] text-slate-500" }, mlLabText(MIXLAB.labOf(target.spectral, opts.ill, opts.obs, calculateXYZFromSpectral)))))
+      : h("div", { className: small }, "Pick a scanned colour from your library, or scan the sample to match."),
     h("input", { className: field, placeholder: `Search ${library.length} scanned library colours…`, value: libQuery, onChange: (e) => setLibQuery(e.target.value) }),
     libHits.length > 0 && h("div", { className: "max-h-48 overflow-y-auto divide-y divide-slate-100 dark:divide-neutral-800 border border-slate-200 dark:border-neutral-800 rounded-md" },
       libHits.map((c) => h("button", { key: c.key, className: "w-full flex items-center gap-2 px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-neutral-800", onClick: () => { setTarget({ name: c.name, spectral: c.spectral, source: "library" }); setLibQuery(""); } },
         sw(c.hex || mlHex(c.spectral), "w-5 h-5"), h("span", { className: "text-[12px] truncate" }, c.name), c.material && h("span", { className: "ml-auto text-[10px] text-slate-400" }, c.material)))),
     h("div", { className: "flex flex-wrap gap-2" },
-      inHand && mlOk(inHand.spectral) && h("button", { className: btn, onClick: () => setTarget({ name: inHand.name || "Colour in hand", spectral: inHand.spectral.map(Number), source: "in-hand" }) }, "Use colour in hand"),
-      h("button", { className: btn, disabled: !latest, onClick: () => setTarget({ name: readingName(latest), spectral: latest.spectral.slice(), source: "scan" }) }, "Use latest scan"),
-      spectro.conn === "connected" && h("button", { className: btn, disabled: spectro.busy, onClick: async () => { const r = await spectroStore.measure({ shop: true, quiet: true }); if (r && mlOk(r.spectral)) setTarget({ name: readingName(r), spectral: r.spectral.slice(), source: "scan" }); } }, spectro.busy ? "Measuring…" : "Measure target"),
+      inHand && mlOk(inHand.spectral) && h("button", { className: btn, onClick: () => setTarget({ name: inHand.name || "Colour in hand", spectral: inHand.spectral.map(Number), source: "in-hand" }) }, "Colour in hand"),
+      latest && h("button", { className: btn, onClick: () => setTarget({ name: readingName(latest), spectral: latest.spectral.slice(), source: "scan" }) }, "Latest scan"),
+      spectro.conn === "connected" && h("button", { className: btn, disabled: spectro.busy, onClick: async () => { const r = await spectroStore.measure({ shop: true, quiet: true }); if (r && mlOk(r.spectral)) setTarget({ name: readingName(r), spectral: r.spectral.slice(), source: "scan" }); } }, spectro.busy ? "Measuring…" : "Measure"),
     ),
   );
 
   // ── 2. substrate ──
   const substrateCard = h("div", { className: card },
-    h("div", { className: head }, "2 · Substrate"),
+    step(2, "Substrate"),
     h("div", { className: "flex flex-wrap gap-1.5" },
       MIXLAB.GENERIC_SUBSTRATES.map((s) => h("button", { key: s.id, className: `${subPreset === s.id && !subScans.length ? btnOn : btn} flex items-center gap-1.5`, onClick: () => { applyPreset(s.id); } }, sw(mlHex(s.scans[0]), "w-3.5 h-3.5"), s.name))),
     subScans.length
       ? h("div", { className: "space-y-1" },
-          h("div", { className: small }, `Using ${subScans.length} scan${subScans.length > 1 ? "s" : ""} of the real substrate${subScans.length > 1 ? " (variation feeds the robustness check)" : ""}. Presets above set uptake and wet-out only.`),
+          h("div", { className: small }, `Using ${subScans.length} scan${subScans.length > 1 ? "s" : ""} of your board. The buttons above only set how it takes the finish.`),
           subScans.map((s, i) => h("div", { key: i, className: "flex items-center gap-2" }, sw(mlHex(s.spectral), "w-5 h-5"), h("span", { className: "text-[12px] truncate flex-1" }, s.name),
             h("button", { className: "text-[11px] text-slate-400 hover:text-red-500", onClick: () => setSubScans(subScans.filter((_, j) => j !== i)) }, "Remove"))))
-      : h("div", { className: "text-[11px] text-amber-700 dark:text-amber-400" }, "Generic curve. Scan the actual board (3–5 spots across the grain) for a real prediction."),
+      : h("div", { className: "text-[11px] text-amber-700 dark:text-amber-400" }, "Generic board. Scan yours in 3–5 spots for a real prediction."),
     h("div", { className: "flex flex-wrap gap-2" },
-      h("button", { className: btn, disabled: !latest, onClick: () => setSubScans([...subScans, { name: readingName(latest), spectral: latest.spectral.slice() }]) }, "Add latest scan"),
-      spectro.conn === "connected" && h("button", { className: btn, disabled: spectro.busy, onClick: async () => { const r = await spectroStore.measure({ shop: true, quiet: true }); if (r && mlOk(r.spectral)) setSubScans((p) => [...p, { name: readingName(r), spectral: r.spectral.slice() }]); } }, spectro.busy ? "Measuring…" : "Measure substrate"),
+      latest && h("button", { className: btn, onClick: () => setSubScans([...subScans, { name: readingName(latest), spectral: latest.spectral.slice() }]) }, "Add latest scan"),
+      spectro.conn === "connected" && h("button", { className: btn, disabled: spectro.busy, onClick: async () => { const r = await spectroStore.measure({ shop: true, quiet: true }); if (r && mlOk(r.spectral)) setSubScans((p) => [...p, { name: readingName(r), spectral: r.spectral.slice() }]); } }, spectro.busy ? "Measuring…" : "Measure board"),
       subScans.length > 0 && h("button", { className: btn, onClick: () => setSubScans([]) }, "Clear scans")),
-    Slider({ label: "Stain uptake (porosity)", value: uptake, min: 0.3, max: 2, step: 0.05, onChange: setUptake, fmt: (v) => `${v.toFixed(2)}×` }),
-    Slider({ label: "Wet-out darkening (raw wood)", value: wetOut, min: 0, max: 1, step: 0.05, onChange: setWetOut, fmt: (v) => v.toFixed(2) }),
-    h("div", { className: small }, "Scanned the board with clear sealer on? Set wet-out to 0."),
+    Fold("Porosity and wet-out", [
+      Slider({ key: "u", label: "Stain uptake (porosity)", value: uptake, min: 0.3, max: 2, step: 0.05, onChange: setUptake, fmt: (v) => `${v.toFixed(2)}×` }),
+      Slider({ key: "w", label: "Wet-out darkening (raw wood)", value: wetOut, min: 0, max: 1, step: 0.05, onChange: setWetOut, fmt: (v) => v.toFixed(2) }),
+      h("div", { key: "n", className: small }, "Scanned the board with clear sealer on? Set wet-out to 0."),
+    ]),
   );
 
-  // ── 3. finish system ──
-  const pct = (v) => `${(v * 100).toFixed(0)} %`;
-  const systemCard = h("div", { className: card },
-    h("div", { className: head }, "3 · Finish system"),
-    h("div", { className: "grid grid-cols-2 gap-1.5" }, Object.keys(MIXLAB_SYSTEMS).map((id) => h("button", { key: id, className: systemId === id ? btnOn : btn, onClick: () => applySystem(id) }, MIXLAB_SYSTEMS[id].label))),
-    Slider({ label: "Film per coat (dry)", value: sys.film, min: 2, max: 80, step: 1, onChange: (v) => setSys({ ...sys, film: v }), fmt: (v) => `${v} µm` }),
-    Slider({ label: "Coats", value: sys.coats, min: 1, max: 4, step: 1, onChange: (v) => setSys({ ...sys, coats: v }) }),
-    Slider({ label: "Clear topcoat (dry)", value: sys.topcoat, min: 0, max: 100, step: 5, onChange: (v) => setSys({ ...sys, topcoat: v }), fmt: (v) => `${v} µm` }),
-    Slider({ label: "Clear-coat ambering", value: sys.amber, min: 0, max: 1, step: 0.05, onChange: (v) => setSys({ ...sys, amber: v }), fmt: (v) => v.toFixed(2) }),
-    Slider({ label: "Max pigment loading (of dry film)", value: opts.maxLoading, min: 0.01, max: 0.45, step: 0.01, onChange: (v) => setOpts({ ...opts, maxLoading: v }), fmt: pct }),
-    Slider({ label: "Max colourants in formula", value: opts.maxColourants, min: 1, max: 4, step: 1, onChange: (v) => setOpts({ ...opts, maxColourants: v }) }),
-    h("label", { className: "flex items-center gap-2 text-[12px]" }, h("input", { type: "checkbox", checked: opts.solveFilm, onChange: (e) => setOpts({ ...opts, solveFilm: e.target.checked }), className: "accent-sky-500" }), "Also solve the film build (µm per coat)"),
-    h("details", { className: "text-[12px]" },
-      h("summary", { className: "cursor-pointer text-slate-500 font-semibold" }, "Advanced: optics, evaluation, variance"),
-      h("div", { className: "space-y-3 pt-3" },
-        h("div", { className: "grid grid-cols-2 gap-2" },
-          h("label", null, h("div", { className: small }, "Instrument geometry"), h("select", { className: field, value: sys.geo, onChange: (e) => setSys({ ...sys, geo: e.target.value }) }, h("option", { value: "sce" }, "45/0 or SCE (Nix)"), h("option", { value: "sci" }, "d/8 SCI"))),
-          h("label", null, h("div", { className: small }, "Evaluate under"), h("select", { className: field, value: `${opts.ill}/${opts.obs}`, onChange: (e) => { const [ill, obs] = e.target.value.split("/"); setOpts({ ...opts, ill, obs: +obs }); } }, ["D65/10", "D65/2", "D50/2", "D50/10"].map((v) => h("option", { key: v, value: v }, v.replace("/", " / ") + "°"))))),
-        Slider({ label: "Internal surface reflectance k2 (Saunderson)", value: sys.k2, min: 0.4, max: 0.7, step: 0.01, onChange: (v) => setSys({ ...sys, k2: v }), fmt: (v) => v.toFixed(2) }),
-        Slider({ label: "Metamerism weight (A + F11)", value: opts.metaWeight, min: 0, max: 1, step: 0.05, onChange: (v) => setOpts({ ...opts, metaWeight: v }), fmt: (v) => v.toFixed(2) }),
-        Slider({ label: "Volume solids of the base", value: opts.volumeSolids, min: 0.05, max: 0.6, step: 0.01, onChange: (v) => setOpts({ ...opts, volumeSolids: v }), fmt: pct }),
-        Slider({ label: "Match tolerance ΔE00", value: opts.tolerance, min: 0.3, max: 3, step: 0.1, onChange: (v) => setOpts({ ...opts, tolerance: v }), fmt: (v) => v.toFixed(1) }),
-        h("div", { className: head }, "Process variance (± 1 sd)"),
-        Slider({ label: "Colourant strength / dosing", value: variance.strength, min: 0, max: 0.2, step: 0.01, onChange: (v) => setVariance({ ...variance, strength: v }), fmt: pct }),
-        Slider({ label: "Film build (spray)", value: variance.film, min: 0, max: 0.4, step: 0.01, onChange: (v) => setVariance({ ...variance, film: v }), fmt: pct }),
-        Slider({ label: "Substrate uptake", value: variance.uptake, min: 0, max: 0.4, step: 0.01, onChange: (v) => setVariance({ ...variance, uptake: v }), fmt: pct }),
-      )),
-  );
-
-  // ── 4. colourants + calibration ──
-  const calStep = (key, label) => h("div", { className: "flex items-center gap-2" },
+  // ── 3. colourants ──
+  const calStep = (key, label) => h("div", { key, className: "flex items-center gap-2" },
     cal[key] ? sw(mlHex(cal[key]), "w-5 h-5") : h("span", { className: "w-5 h-5 rounded-md border border-dashed border-slate-300 inline-block" }),
     h("span", { className: "text-[12px] flex-1" }, label),
     h("button", { className: btn, disabled: !latest, onClick: () => setCal({ ...cal, [key]: latest.spectral.slice() }) }, "Use latest scan"));
@@ -20346,97 +20350,143 @@ const ViewMixLab = ({ colorData, compact = false, inHand = null }) => {
     setMsg(r.hiding ? "Saved, but the drawdown fully hid the backing (contrast ratio ≥ 0.98), so the strength split between K and S is uncertain. Redo it with a thinner film or lower loading." : `Saved ${cal.name || "colourant"} (contrast ratio ${r.contrast.toFixed(2)}).`);
     setCal(null);
   };
+  const onCount = colourants.filter((c) => c.on).length;
   const colourantCard = h("div", { className: card },
-    h("div", { className: "flex items-center justify-between" }, h("div", { className: head }, "4 · Colourants"), h("button", { className: btn, onClick: () => setCal(cal ? null : { name: "", ci: "", loading: 2, film: 25, density: 2 }) }, cal ? "Cancel" : "Calibrate from drawdown")),
-    cal && h("div", { className: "space-y-2 p-3 rounded-lg bg-slate-100 dark:bg-neutral-800" },
-      h("div", { className: small }, "Draw the colourant (in your clear base, at a known loading) over a Leneta opacity card. Scan the bare white and black, then the film over each. Keep the film thin enough that the black still shows through."),
-      h("div", { className: "grid grid-cols-2 gap-2" },
-        h("input", { className: field, placeholder: "Name (e.g. Mohawk Yellow Toner)", value: cal.name, onChange: (e) => setCal({ ...cal, name: e.target.value }) }),
-        h("input", { className: field, placeholder: "CI / code", value: cal.ci, onChange: (e) => setCal({ ...cal, ci: e.target.value }) }),
-        h("label", null, h("div", { className: small }, "Loading, % of dry film"), h("input", { className: field, type: "number", step: 0.1, value: cal.loading, onChange: (e) => setCal({ ...cal, loading: +e.target.value }) })),
-        h("label", null, h("div", { className: small }, "Dry film, µm"), h("input", { className: field, type: "number", value: cal.film, onChange: (e) => setCal({ ...cal, film: +e.target.value }) })),
-        h("label", null, h("div", { className: small }, "Density, g/mL"), h("input", { className: field, type: "number", step: 0.1, value: cal.density, onChange: (e) => setCal({ ...cal, density: +e.target.value }) }))),
-      calStep("white", "Bare white of card"), calStep("black", "Bare black of card"), calStep("overWhite", "Film over white"), calStep("overBlack", "Film over black"),
-      h("button", { className: btnOn, disabled: !(cal.white && cal.black && cal.overWhite && cal.overBlack && cal.loading > 0 && cal.film > 0), onClick: saveCal }, "Work out K & S and save")),
-    h("div", { className: "divide-y divide-slate-100 dark:divide-neutral-800" },
-      colourants.map((c) => h("label", { key: c.id, className: "flex items-center gap-2 py-1.5 cursor-pointer" },
-        h("input", { type: "checkbox", checked: c.enabled, className: "accent-sky-500", onChange: () => setDisabled(c.enabled ? [...disabled, c.id] : disabled.filter((d) => d !== c.id)) }),
-        sw(mlHex(MIXLAB.rInf(c.K, c.S)), "w-5 h-5"),
-        h("span", { className: "text-[12px] flex-1 truncate" }, c.name, c.ci && h("span", { className: "text-slate-400" }, ` · ${c.ci}`)),
-        h("span", { className: `text-[9px] uppercase font-bold tracking-wider ${c.generic ? "text-amber-600" : "text-sky-500"}` }, c.generic ? "generic" : "calibrated"),
-        !c.generic && h("button", { className: "text-[11px] text-slate-400 hover:text-red-500", onClick: (e) => { e.preventDefault(); setCustom(custom.filter((x) => x.id !== c.id)); } }, "Delete")))),
-    h("div", { className: "flex gap-2" },
-      h("button", { className: btn, onClick: () => { const b = new Blob([JSON.stringify(custom, null, 1)], { type: "application/json" }); const a = document.createElement("a"); a.href = URL.createObjectURL(b); a.download = "colourants.json"; a.click(); } }, "Export calibrated"),
-      h("label", { className: `${btn} inline-flex items-center cursor-pointer` }, "Import", h("input", { type: "file", accept: ".json", className: "hidden", onChange: async (e) => { try { const arr = JSON.parse(await e.target.files[0].text()); if (Array.isArray(arr)) setCustom([...custom, ...arr.filter((c) => c && mlOk(c.K) && mlOk(c.S)).map((c) => ({ ...c, generic: false }))]); } catch (err) { setMsg("That file isn't a colourant export."); } } }))),
+    step(3, "Colourants", h("span", { className: small }, `${onCount} of ${colourants.length} on`)),
+    h("div", { className: "flex flex-wrap gap-1" }, colourants.filter((c) => c.on).map((c) => h("span", { key: c.id, title: c.fits ? c.name : `${c.name}: not used in a ${system.label.toLowerCase()}`, className: "inline-flex", style: { opacity: c.fits ? 1 : 0.25 } }, sw(mlHex(MIXLAB.rInf(c.K, c.S)), "w-5 h-5")))),
+    Fold("Choose colourants", [
+      h("div", { key: "list", className: "divide-y divide-slate-100 dark:divide-neutral-800" },
+        colourants.map((c) => h("label", { key: c.id, className: "flex items-center gap-2 py-1.5 cursor-pointer" },
+          h("input", { type: "checkbox", checked: c.on, className: "accent-sky-500", onChange: () => setDisabled(c.on ? [...disabled, c.id] : disabled.filter((d) => d !== c.id)) }),
+          sw(mlHex(MIXLAB.rInf(c.K, c.S)), "w-5 h-5"),
+          h("span", { className: `text-[12px] flex-1 truncate ${c.fits ? "" : "text-slate-400"}` }, c.name, c.ci && h("span", { className: "text-slate-400" }, ` · ${c.ci}`)),
+          h("span", { className: `text-[9px] uppercase font-bold tracking-wider ${c.generic ? "text-amber-600" : "text-sky-500"}` }, c.generic ? "generic" : "calibrated"),
+          !c.generic && h("button", { className: "text-[11px] text-slate-400 hover:text-red-500", onClick: (e) => { e.preventDefault(); setCustom(custom.filter((x) => x.id !== c.id)); } }, "Delete")))),
+      h("div", { key: "fits", className: small }, "Greyed ones are left out by the finish system you choose in step 4."),
+      Fold("Your own colourants (drawdown calibration)", [
+        h("div", { key: "intro", className: small }, "Draw the colourant (in your clear base, at a known loading) over a Leneta opacity card. Scan the bare white and black, then the film over each. Keep the film thin enough that the black still shows through."),
+        !cal && h("button", { key: "start", className: btn, onClick: () => setCal({ name: "", ci: "", loading: 2, film: 25, density: 2 }) }, "Calibrate from a drawdown"),
+        cal && h("div", { key: "cal", className: "space-y-2 p-3 rounded-lg bg-slate-100 dark:bg-neutral-800" },
+          h("div", { className: "grid grid-cols-2 gap-2" },
+            h("input", { className: field, placeholder: "Name", value: cal.name, onChange: (e) => setCal({ ...cal, name: e.target.value }) }),
+            h("input", { className: field, placeholder: "CI / code", value: cal.ci, onChange: (e) => setCal({ ...cal, ci: e.target.value }) }),
+            h("label", null, h("div", { className: small }, "Loading, % of dry film"), h("input", { className: field, type: "number", step: 0.1, value: cal.loading, onChange: (e) => setCal({ ...cal, loading: +e.target.value }) })),
+            h("label", null, h("div", { className: small }, "Dry film, µm"), h("input", { className: field, type: "number", value: cal.film, onChange: (e) => setCal({ ...cal, film: +e.target.value }) })),
+            h("label", null, h("div", { className: small }, "Density, g/mL"), h("input", { className: field, type: "number", step: 0.1, value: cal.density, onChange: (e) => setCal({ ...cal, density: +e.target.value }) }))),
+          calStep("white", "Bare white of card"), calStep("black", "Bare black of card"), calStep("overWhite", "Film over white"), calStep("overBlack", "Film over black"),
+          h("div", { className: "flex gap-2" },
+            h("button", { className: btnOn, disabled: !(cal.white && cal.black && cal.overWhite && cal.overBlack && cal.loading > 0 && cal.film > 0), onClick: saveCal }, "Work out K & S and save"),
+            h("button", { className: btn, onClick: () => setCal(null) }, "Cancel"))),
+        h("div", { key: "io", className: "flex gap-2" },
+          h("button", { className: btn, disabled: !custom.length, onClick: () => { const b = new Blob([JSON.stringify(custom, null, 1)], { type: "application/json" }); const a = document.createElement("a"); a.href = URL.createObjectURL(b); a.download = "colourants.json"; a.click(); } }, "Export"),
+          h("label", { className: `${btn} inline-flex items-center cursor-pointer` }, "Import", h("input", { type: "file", accept: ".json", className: "hidden", onChange: async (e) => { try { const arr = JSON.parse(await e.target.files[0].text()); if (Array.isArray(arr)) setCustom([...custom, ...arr.filter((c) => c && mlOk(c.K) && mlOk(c.S)).map((c) => ({ ...c, generic: false }))]); } catch (err) { setMsg("That file isn't a colourant export."); } } }))),
+      ], { key: "cal" }),
+    ]),
   );
 
-  // ── results ──
+  // ── 4. finish system ──
+  const systemCard = h("div", { className: card },
+    step(4, "Finish system"),
+    h("div", { className: "grid grid-cols-2 gap-1.5" }, Object.keys(MIXLAB_SYSTEMS).map((id) => h("button", { key: id, className: systemId === id ? btnOn : btn, onClick: () => applySystem(id) }, MIXLAB_SYSTEMS[id].label))),
+    h("div", { className: small }, `${system.note} ${usable.length} of your ${onCount} colourants fit.`),
+    Fold("Film, coats and loading", [
+      Slider({ key: "f", label: "Film per coat (dry)", value: sys.film, min: 2, max: 80, step: 1, onChange: (v) => setSys({ ...sys, film: v }), fmt: (v) => `${v} µm` }),
+      Slider({ key: "c", label: "Coats", value: sys.coats, min: 1, max: 4, step: 1, onChange: (v) => setSys({ ...sys, coats: v }) }),
+      Slider({ key: "t", label: "Clear topcoat (dry)", value: sys.topcoat, min: 0, max: 100, step: 5, onChange: (v) => setSys({ ...sys, topcoat: v }), fmt: (v) => `${v} µm` }),
+      Slider({ key: "a", label: "Clear-coat ambering", value: sys.amber, min: 0, max: 1, step: 0.05, onChange: (v) => setSys({ ...sys, amber: v }), fmt: (v) => v.toFixed(2) }),
+      Slider({ key: "l", label: "Max pigment loading (of dry film)", value: opts.maxLoading, min: 0.01, max: 0.45, step: 0.01, onChange: (v) => setOpts({ ...opts, maxLoading: v }), fmt: pct }),
+      Slider({ key: "m", label: "Max colourants in formula", value: opts.maxColourants, min: 1, max: 4, step: 1, onChange: (v) => setOpts({ ...opts, maxColourants: v }) }),
+      h("label", { key: "sf", className: "flex items-center gap-2 text-[12px]" }, h("input", { type: "checkbox", checked: opts.solveFilm, onChange: (e) => setOpts({ ...opts, solveFilm: e.target.checked }), className: "accent-sky-500" }), "Also solve the film build (µm per coat)"),
+    ]),
+    Fold("Optics, lighting and process variance", [
+      h("div", { key: "g", className: "grid grid-cols-2 gap-2" },
+        h("label", null, h("div", { className: small }, "Instrument geometry"), h("select", { className: field, value: sys.geo, onChange: (e) => setSys({ ...sys, geo: e.target.value }) }, h("option", { value: "sce" }, "45/0 or SCE (Nix)"), h("option", { value: "sci" }, "d/8 SCI"))),
+        h("label", null, h("div", { className: small }, "Evaluate under"), h("select", { className: field, value: `${opts.ill}/${opts.obs}`, onChange: (e) => { const [ill, obs] = e.target.value.split("/"); setOpts({ ...opts, ill, obs: +obs }); } }, ["D65/10", "D65/2", "D50/2", "D50/10"].map((v) => h("option", { key: v, value: v }, v.replace("/", " / ") + "°"))))),
+      Slider({ key: "k2", label: "Internal surface reflectance k2 (Saunderson)", value: sys.k2, min: 0.4, max: 0.7, step: 0.01, onChange: (v) => setSys({ ...sys, k2: v }), fmt: (v) => v.toFixed(2) }),
+      Slider({ key: "mw", label: "Metamerism weight (A + F11)", value: opts.metaWeight, min: 0, max: 1, step: 0.05, onChange: (v) => setOpts({ ...opts, metaWeight: v }), fmt: (v) => v.toFixed(2) }),
+      Slider({ key: "vs", label: "Volume solids of the base", value: opts.volumeSolids, min: 0.05, max: 0.6, step: 0.01, onChange: (v) => setOpts({ ...opts, volumeSolids: v }), fmt: pct }),
+      Slider({ key: "tol", label: "Match tolerance ΔE00", value: opts.tolerance, min: 0.3, max: 3, step: 0.1, onChange: (v) => setOpts({ ...opts, tolerance: v }), fmt: (v) => v.toFixed(1) }),
+      h("div", { key: "vh", className: head }, "Process variance (± 1 sd)"),
+      Slider({ key: "vstr", label: "Colourant strength / dosing", value: variance.strength, min: 0, max: 0.2, step: 0.01, onChange: (v) => setVariance({ ...variance, strength: v }), fmt: pct }),
+      Slider({ key: "vf", label: "Film build (spray)", value: variance.film, min: 0, max: 0.4, step: 0.01, onChange: (v) => setVariance({ ...variance, film: v }), fmt: pct }),
+      Slider({ key: "vu", label: "Substrate uptake", value: variance.uptake, min: 0, max: 0.4, step: 0.01, onChange: (v) => setVariance({ ...variance, uptake: v }), fmt: pct }),
+    ]),
+  );
+
+  // ── 5. solve, the answer, and the details folded below it ──
   const r = live;
   const deTone = (d) => (d <= opts.tolerance ? "text-sky-500" : d <= opts.tolerance * 2 ? "text-amber-600" : "text-red-500");
-  const results = h("div", { className: "space-y-4" },
-    h("div", { className: card },
+  const warnings = r ? r.notes.filter((n) => n.level === "warn") : [];
+  const solveCard = h("div", { className: card },
+    step(5, "Solve"),
+    h("button", { className: `${btnOn} w-full h-11 text-[14px]`, disabled: !target || !scans.length || busy > 0, onClick: run }, busy > 0 ? `Solving… ${Math.round(busy * 100)} %` : "Solve formula"),
+    h("div", { className: small }, !target ? "Choose a target colour first (step 1)." : `${usable.length} colourants, up to ${opts.maxColourants} per formula, as a ${system.label.toLowerCase()} over ${subScans.length ? `${subScans.length} board scan(s)` : preset?.name}.`),
+    msg && h("div", { className: "text-[12px] text-amber-700 dark:text-amber-400" }, msg),
+    r && h("div", { className: "space-y-2.5 pt-2 border-t border-slate-100 dark:border-neutral-800" },
       h("div", { className: "flex items-center gap-3" },
-        h("button", { className: `${btnOn} h-10 px-5 text-[13px] whitespace-nowrap shrink-0`, disabled: !target || !scans.length || busy > 0, onClick: run }, busy > 0 ? `Solving… ${Math.round(busy * 100)} %` : "Solve formula"),
-        h("div", { className: small }, !target ? "Choose a target first." : `${colourants.filter((c) => c.enabled).length} colourants, up to ${opts.maxColourants} per formula, over ${subScans.length ? `${subScans.length} substrate scan(s)` : preset?.name}.`)),
-      msg && h("div", { className: "text-[12px] text-amber-700 dark:text-amber-400" }, msg)),
-    r && h("div", { className: card },
-      h("div", { className: "grid grid-cols-3 gap-2" },
-        [["Target", target.spectral], ["Predicted", r.R], ["Substrate", r.Rg]].map(([lbl, sp]) => h("div", { key: lbl },
-          h("div", { className: "h-20 md:h-28 rounded-lg border border-slate-200 dark:border-neutral-700", style: { background: mlHex(sp) } }),
-          h("div", { className: "text-[11px] font-semibold mt-1" }, lbl), h("div", { className: "font-mono text-[9px] text-slate-500" }, mlLabText(MIXLAB.labOf(sp, opts.ill, opts.obs, calculateXYZFromSpectral)))))),
-      h("div", { className: "flex items-baseline gap-2" }, h("span", { className: `text-2xl font-bold ${deTone(r.de)}` }, `ΔE00 ${r.de.toFixed(2)}`), h("span", { className: small }, `${opts.ill} / ${opts.obs}° · tolerance ${opts.tolerance}`)),
-      r.perScan.length > 1 && h("div", null, h("div", { className: small }, "Result on each substrate scan"),
-        h("div", { className: "flex gap-1 mt-1" }, r.perScan.map((p, i) => h("div", { key: i, className: "flex-1 text-center" }, h("div", { className: "h-8 rounded", style: { background: mlHex(p.R) } }), h("div", { className: `font-mono text-[9px] ${deTone(p.de)}` }, p.de.toFixed(2))))))),
-    r && h("div", { className: card },
-      h("div", { className: "flex items-center justify-between" }, h("div", { className: head }, "Formula"),
+        h("div", { className: "flex rounded-lg overflow-hidden border border-slate-200 dark:border-neutral-700 shrink-0" },
+          h("span", { title: "Target", className: "w-11 h-11", style: { background: mlHex(target.spectral) } }),
+          h("span", { title: "Predicted", className: "w-11 h-11", style: { background: mlHex(r.R) } })),
+        h("div", { className: "min-w-0" },
+          h("div", { className: `text-xl font-bold leading-tight ${deTone(r.de)}` }, `ΔE00 ${r.de.toFixed(2)}`),
+          h("div", { className: small }, `${(closenessOf(r.de) || { word: "" }).word} · target left, predicted right`))),
+      h("div", { className: "flex items-center justify-between" },
+        h("div", { className: small }, `${(MIXLAB_SYSTEMS[r.systemId] || system).label} · ${(+r.sys.film).toFixed(0)} µm × ${r.sys.coats}${r.sys.topcoat ? ` + ${r.sys.topcoat} µm clear` : ""}`),
         h("button", { className: btn, onClick: () => { try { navigator.clipboard.writeText(formulaText()); setMsg("Formula copied."); } catch (e) {} } }, "Copy")),
-      h("div", { className: small }, `${MIXLAB_SYSTEMS[systemId].label} · film ${(+r.sys.film).toFixed(0)} µm × ${r.sys.coats} coat(s)${r.sys.topcoat ? ` + ${r.sys.topcoat} µm clear` : ""} · total loading ${(r.totalLoading * 100).toFixed(2)} %`),
-      h("table", { className: "w-full text-[12px]" },
-        h("thead", null, h("tr", { className: "text-left text-[10px] uppercase tracking-wider text-slate-400" }, h("th", { className: "py-1" }, "Colourant"), h("th", null, "% film"), h("th", null, "Parts"), h("th", null, "g/L base"))),
-        h("tbody", null, r.cols.map((c, j) => {
-          const row = r.rows.find((x) => x.id === c.id);
-          return h("tr", { key: c.id, className: "border-t border-slate-100 dark:border-neutral-800 align-top" },
-            h("td", { className: "py-1.5" }, h("div", { className: "flex items-center gap-1.5" }, sw(mlHex(MIXLAB.rInf(c.K, c.S)), "w-3.5 h-3.5"), c.name),
-              h("input", { type: "range", min: 0, max: Math.max(0.001, result.conc[j] * 2.5, 0.005), step: 0.0001, value: tweak ? tweak[j] : 0, className: "w-full accent-sky-500", onChange: (e) => { const t = tweak.slice(); t[j] = +e.target.value; setTweak(t); }, onMouseUp: reMc, onTouchEnd: reMc })),
-            h("td", { className: "font-mono" }, row ? (row.loading * 100).toFixed(2) : "0"), h("td", { className: "font-mono" }, row ? row.parts.toFixed(1) : "0"), h("td", { className: "font-mono" }, row ? row.gPerL.toFixed(1) : "0"));
-        }))),
-      h("div", { className: small }, "Drag a colourant's slider to see how dosing moves the colour."),
-      tweak && result && tweak.some((v, j) => Math.abs(v - result.conc[j]) > 1e-6) && h("button", { className: btn, onClick: () => { setTweak(result.conc.slice()); setTimeout(reMc, 0); } }, "Reset to solved")),
-    r && h("div", { className: card },
-      h("div", { className: head }, "Under different lights"),
-      h("div", { className: "flex flex-wrap gap-1.5" }, r.under.map((u) => h("span", { key: u.ill, className: "px-2 py-1 rounded-md bg-slate-100 dark:bg-neutral-800 text-[11px]" },
-        h("span", { className: "text-slate-500" }, { D65: "Daylight D65", D50: "D50", A: "Incandescent A", F11: "Tri-band LED/F11", F2: "Cool white F2" }[u.ill] + " "), h("span", { className: `font-mono font-bold ${deTone(u.de)}` }, u.de.toFixed(2))))),
-      mc && h("div", null,
-        h("div", { className: head }, `Robustness (${mc.n} simulated batches)`),
-        h("div", { className: "flex items-center gap-3 mt-1" },
-          h("div", { className: "flex-1 h-2.5 rounded-full bg-slate-200 dark:bg-neutral-800 overflow-hidden" }, h("div", { className: "h-full bg-sky-500", style: { width: `${(mc.pass * 100).toFixed(0)}%` } })),
-          h("span", { className: "text-[12px] font-semibold" }, `${(mc.pass * 100).toFixed(0)} % within tolerance`)),
-        h("div", { className: small }, `Median ΔE00 ${mc.p50.toFixed(2)} · 95th percentile ${mc.p95.toFixed(2)} with ±${(variance.strength * 100).toFixed(0)} % dosing, ±${(variance.film * 100).toFixed(0)} % film, ±${(variance.uptake * 100).toFixed(0)} % uptake${scans.length > 1 ? ", across your substrate scans" : ""}.`))),
-    r && h("div", { className: card },
-      h("div", { className: head }, "Spectral reflectance"),
-      h(MixLabCurves, { series: [{ sp: r.Rg, color: "var(--text-muted)", dash: "3 3", width: 1.2 }, { sp: target.spectral, color: "var(--text-strong)", width: 2 }, { sp: r.R, color: "var(--accent)", dash: "5 3", width: 2 }] }),
-      h("div", { className: "flex gap-4 text-[10px] text-slate-500" }, h("span", null, "— Target"), h("span", { style: { color: "var(--accent)" } }, "- - Predicted"), h("span", null, "··· Substrate")),
-      h("div", { className: small }, "Curves that cross the target rather than follow it match under one light only (metamerism).")),
-    r && r.notes.length > 0 && h("div", { className: card },
-      h("div", { className: head }, "Notes"),
-      r.notes.map((n, i) => h("div", { key: i, className: `text-[12px] ${n.level === "warn" ? "text-amber-700 dark:text-amber-400" : "text-slate-600"}` }, n.text))),
-    !r && h("div", { className: `${card} text-[12px] text-slate-500 leading-relaxed` },
-      h("div", { className: head }, "How it works"),
-      h("p", null, "The finish is modelled as a translucent layer over your substrate using Kubelka-Munk theory: each colourant absorbs (K) and scatters (S) light at every wavelength, and the layer's thickness decides how much of the substrate shows through. The solver searches combinations of your enabled colourants for the leanest formula whose predicted spectrum matches the target, weighting daylight ΔE00 and penalising drift under incandescent and LED light."),
-      h("p", null, "For production accuracy: scan the real board in several spots, and calibrate your own colourants from drawdowns. The generic curves are only illustrative.")),
+      h("div", { className: "divide-y divide-slate-100 dark:divide-neutral-800" },
+        r.rows.map((row) => { const c = r.cols.find((x) => x.id === row.id); return h("div", { key: row.id, className: "flex items-center gap-2 py-1.5 text-[12px]" },
+          sw(mlHex(MIXLAB.rInf(c.K, c.S)), "w-4 h-4"), h("span", { className: "flex-1 truncate" }, row.name),
+          h("span", { className: "font-mono font-semibold" }, `${(row.loading * 100).toFixed(2)} %`), h("span", { className: "font-mono text-slate-400 w-14 text-right" }, `${row.parts.toFixed(0)} pts`)); })),
+      warnings.length > 0 && h("div", { className: "text-[11px] text-amber-700 dark:text-amber-400" }, warnings[0].text, warnings.length > 1 ? ` (+${warnings.length - 1} more in the details)` : ""),
+      Fold(`Details: dosing, lighting, robustness, spectrum${r.notes.length ? `, ${r.notes.length} note${r.notes.length > 1 ? "s" : ""}` : ""}`, [
+        h("div", { key: "sw", className: "grid grid-cols-3 gap-2" },
+          [["Target", target.spectral], ["Predicted", r.R], ["Substrate", r.Rg]].map(([lbl, sp]) => h("div", { key: lbl },
+            h("div", { className: "h-14 rounded-lg border border-slate-200 dark:border-neutral-700", style: { background: mlHex(sp) } }),
+            h("div", { className: "text-[11px] font-semibold mt-1" }, lbl), h("div", { className: "font-mono text-[9px] text-slate-500" }, mlLabText(MIXLAB.labOf(sp, opts.ill, opts.obs, calculateXYZFromSpectral)))))),
+        h("div", { key: "dose" },
+          h("div", { className: head }, "Dosing"),
+          h("table", { className: "w-full text-[12px]" },
+            h("thead", null, h("tr", { className: "text-left text-[10px] uppercase tracking-wider text-slate-400" }, h("th", { className: "py-1" }, "Colourant"), h("th", null, "% film"), h("th", null, "Parts"), h("th", null, "g/L"))),
+            h("tbody", null, r.cols.map((c, j) => {
+              const row = r.rows.find((x) => x.id === c.id);
+              return h("tr", { key: c.id, className: "border-t border-slate-100 dark:border-neutral-800 align-top" },
+                h("td", { className: "py-1.5" }, h("div", { className: "flex items-center gap-1.5" }, sw(mlHex(MIXLAB.rInf(c.K, c.S)), "w-3.5 h-3.5"), c.name),
+                  h("input", { type: "range", min: 0, max: Math.max(0.001, result.conc[j] * 2.5, 0.005), step: 0.0001, value: tweak ? tweak[j] : 0, className: "w-full accent-sky-500", onChange: (e) => { const t = tweak.slice(); t[j] = +e.target.value; setTweak(t); }, onMouseUp: reMc, onTouchEnd: reMc })),
+                h("td", { className: "font-mono" }, row ? (row.loading * 100).toFixed(2) : "0"), h("td", { className: "font-mono" }, row ? row.parts.toFixed(1) : "0"), h("td", { className: "font-mono" }, row ? row.gPerL.toFixed(1) : "0"));
+            }))),
+          h("div", { className: small }, "Drag a colourant's slider to see how dosing moves the colour."),
+          tweak && result && tweak.some((v, j) => Math.abs(v - result.conc[j]) > 1e-6) && h("button", { className: `${btn} mt-1`, onClick: () => { setTweak(result.conc.slice()); setTimeout(reMc, 0); } }, "Reset to solved")),
+        r.perScan.length > 1 && h("div", { key: "per" }, h("div", { className: head }, "On each board scan"),
+          h("div", { className: "flex gap-1 mt-1" }, r.perScan.map((p, i) => h("div", { key: i, className: "flex-1 text-center" }, h("div", { className: "h-8 rounded", style: { background: mlHex(p.R) } }), h("div", { className: `font-mono text-[9px] ${deTone(p.de)}` }, p.de.toFixed(2)))))),
+        h("div", { key: "light" },
+          h("div", { className: head }, "Under different lights"),
+          h("div", { className: "flex flex-wrap gap-1.5 mt-1" }, r.under.map((u) => h("span", { key: u.ill, className: "px-2 py-1 rounded-md bg-slate-100 dark:bg-neutral-800 text-[11px]" },
+            h("span", { className: "text-slate-500" }, { D65: "Daylight D65", D50: "D50", A: "Incandescent A", F11: "Tri-band LED/F11", F2: "Cool white F2" }[u.ill] + " "), h("span", { className: `font-mono font-bold ${deTone(u.de)}` }, u.de.toFixed(2)))))),
+        mc && h("div", { key: "mc" },
+          h("div", { className: head }, `Robustness (${mc.n} simulated batches)`),
+          h("div", { className: "flex items-center gap-3 mt-1" },
+            h("div", { className: "flex-1 h-2.5 rounded-full bg-slate-200 dark:bg-neutral-800 overflow-hidden" }, h("div", { className: "h-full bg-sky-500", style: { width: `${(mc.pass * 100).toFixed(0)}%` } })),
+            h("span", { className: "text-[12px] font-semibold" }, `${(mc.pass * 100).toFixed(0)} % within tolerance`)),
+          h("div", { className: small }, `Median ΔE00 ${mc.p50.toFixed(2)} · 95th percentile ${mc.p95.toFixed(2)} with ±${(variance.strength * 100).toFixed(0)} % dosing, ±${(variance.film * 100).toFixed(0)} % film, ±${(variance.uptake * 100).toFixed(0)} % uptake${scans.length > 1 ? ", across your board scans" : ""}.`)),
+        h("div", { key: "spec" },
+          h("div", { className: head }, "Spectral reflectance"),
+          h(MixLabCurves, { series: [{ sp: r.Rg, color: "var(--text-muted)", dash: "3 3", width: 1.2 }, { sp: target.spectral, color: "var(--text-strong)", width: 2 }, { sp: r.R, color: "var(--accent)", dash: "5 3", width: 2 }] }),
+          h("div", { className: "flex gap-4 text-[10px] text-slate-500" }, h("span", null, "— Target"), h("span", { style: { color: "var(--accent)" } }, "- - Predicted"), h("span", null, "··· Substrate")),
+          h("div", { className: small }, "Curves that cross the target rather than follow it match under one light only (metamerism).")),
+        r.notes.length > 0 && h("div", { key: "notes", className: "space-y-1" },
+          h("div", { className: head }, "Notes"),
+          r.notes.map((n, i) => h("div", { key: i, className: `text-[12px] ${n.level === "warn" ? "text-amber-700 dark:text-amber-400" : "text-slate-600"}` }, n.text))),
+      ], { "data-mixlab-details": "" })),
   );
 
-  // in the side panel: one column, the answer right after what it needs
-  if (compact)
-    return h("div", { className: "flex flex-col gap-3", "data-mixlab": "" },
-      h("div", { className: small }, "Work out the colourants to put on a substrate (wood, primed MDF) to reach a target colour."),
-      targetCard, substrateCard, results, systemCard, colourantCard);
-  return h("div", { className: "w-full h-full overflow-y-auto" },
-    h("div", { className: "max-w-6xl mx-auto p-3 md:p-6 grid gap-4 md:grid-cols-[minmax(320px,400px)_1fr] pb-28" },
-      h("div", { className: "space-y-4" },
-        h("div", null, h("h2", { className: "text-lg font-bold" }, "Stain & Paint Lab"), h("div", { className: small }, "Work out the colourants to put on a substrate to reach a target colour.")),
-        targetCard, substrateCard, systemCard, colourantCard),
-      h("div", { className: "space-y-4 md:sticky md:top-0 md:self-start" }, results)));
+  const howItWorks = Fold("How it works", [
+    h("p", { key: 1, className: `${small} leading-relaxed` }, "The finish is modelled as a translucent layer over your substrate using Kubelka-Munk theory: each colourant absorbs (K) and scatters (S) light at every wavelength, and the layer's thickness decides how much of the substrate shows through. The solver searches combinations of the colourants that suit your finish for the leanest formula whose predicted spectrum matches the target, weighting daylight ΔE00 and penalising drift under incandescent and LED light."),
+    h("p", { key: 2, className: `${small} leading-relaxed` }, "For production accuracy: scan the real board in several spots, and calibrate your own colourants from drawdowns. The generic curves are only illustrative."),
+  ]);
+
+  return h("div", { className: "flex flex-col gap-3", "data-mixlab": "" },
+    h("div", { className: small }, "Work out the colourants to put on a substrate (wood, primed MDF) to reach a target colour."),
+    targetCard, substrateCard, colourantCard, systemCard, solveCard, howItWorks);
 };
 
 // Modals previously had no keyboard dismiss at all.
@@ -30764,7 +30814,7 @@ const AppUI = ({
               CollapsiblePanel,
               { title: "Stain & Paint Lab", icon: "flask-conical", defaultOpen: false },
               React.createElement(ViewMixLab, {
-                colorData, compact: true,
+                colorData,
                 inHand: crosshair && (crosshair.activeSpectral || crosshair.temporarySpectral)
                   ? { name: activeName || "Colour in hand", spectral: crosshair.activeSpectral || crosshair.temporarySpectral }
                   : null,
