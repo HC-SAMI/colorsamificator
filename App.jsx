@@ -14609,7 +14609,7 @@ const INSPECTOR_TABS = [
   { id: "matches", label: "Matches", icon: "palette", titles: ["Commercial Matches", "Cross-Reference"] },
   { id: "values", label: "Values", icon: "sliders", titles: ["Conversions"] },
   { id: "spectrum", label: "Spectrum", icon: "activity", titles: ["Spectrophotometer", "Spectral Response"] },
-  { id: "palette", label: "Palette", icon: "aperture", titles: ["Harmonies", "Palette Playground", "Gradient", "Delta E Comparisons"] },
+  { id: "palette", label: "Palette", icon: "aperture", titles: ["Harmonies", "Palette Playground", "Gradient", "Stain & Paint Lab", "Delta E Comparisons"] },
   { id: "notes", label: "Notes", icon: "sticky-note", titles: ["Names & suppliers", "Picture", "Tags", "Anchor Notes"] },
 ];
 const INSPECTOR_KEY = "csam-inspector-tab";
@@ -15530,6 +15530,8 @@ const LabelSheetPreview = ({ slots, start, onStart, borders, sheets = 1 }) => {
 // (compare two, run a gradient, see them full screen, print, save).
 const openInspectorPanel = (tab, title) => {
   try { window.dispatchEvent(new CustomEvent("csam-inspector-tab", { detail: tab })); } catch (e) {}
+  // on a phone the panels live in a sheet: bring it up
+  try { window.dispatchEvent(new CustomEvent("csam-open-sheet")); } catch (e) {}
   if (title) {
     PANEL_OPEN_STATE[title] = true;
     setTimeout(() => { try { window.dispatchEvent(new CustomEvent("csam-open-panel", { detail: title })); } catch (e) {} }, 60);
@@ -15651,6 +15653,7 @@ const PaletteTray = ({ items, current, onAdd, onPick, onRemove, onReorder, onCom
           n >= 2 && React.createElement(TrayChip, { icon: "git-compare", label: picking ? "Cancel compare" : "Compare", wide: some, title: n === 2 ? "Compare these two side by side" : "Pick two colours to compare side by side", onClick: compare, active: !!picking, "data-tray-compare": "" }),
           React.createElement(TrayChip, { icon: "blend", label: "Gradient", wide: all, title: "Make a gradient from the colour in hand", onClick: () => openInspectorPanel("palette", "Gradient") }),
           React.createElement(TrayChip, { icon: "aperture", label: "Pairings", wide: all, title: "Colours that go with the one in hand", onClick: () => openInspectorPanel("palette", "Harmonies") }),
+          React.createElement(TrayChip, { icon: "flask-conical", label: "Mix", wide: all, title: "Stain & Paint Lab: the colourants to put on a substrate to reach a target colour", onClick: () => openInspectorPanel("palette", "Stain & Paint Lab") }),
           n > 0 && React.createElement(TrayChip, { icon: "maximize", label: "Full screen", wide: all, title: "See the palette full screen", onClick: onFullscreen }),
           n > 0 && React.createElement(TrayChip, { icon: "printer", label: "Print labels", wide: some, title: "Print Avery 5159 labels for the palette", onClick: onPrint }),
           React.createElement(
@@ -20150,7 +20153,9 @@ const MixLabCurves = ({ series }) => {
   );
 };
 
-const ViewMixLab = ({ colorData }) => {
+// compact: in the Palette tab of the side panel (one column); inHand: the
+// colour in hand ({ name, spectral }) to offer as the target
+const ViewMixLab = ({ colorData, compact = false, inHand = null }) => {
   const h = React.createElement;
   const spectro = useSpectro();
   const saved = useMemo(mlLoad, []);
@@ -20247,7 +20252,9 @@ const ViewMixLab = ({ colorData }) => {
   };
 
   // ── styles ──
-  const card = "rounded-xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 space-y-3";
+  const card = compact
+    ? "rounded-lg border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-3 space-y-3"
+    : "rounded-xl border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 p-4 space-y-3";
   const head = "text-[11px] font-bold uppercase tracking-widest text-slate-500";
   const btn = "h-8 px-3 rounded-md border border-slate-200 dark:border-neutral-700 text-[12px] font-semibold hover:border-sky-500 disabled:opacity-40";
   const btnOn = "h-8 px-3 rounded-md bg-sky-500 text-white text-[12px] font-semibold hover:bg-sky-600 disabled:opacity-40";
@@ -20272,6 +20279,7 @@ const ViewMixLab = ({ colorData }) => {
       libHits.map((c) => h("button", { key: c.key, className: "w-full flex items-center gap-2 px-2 py-1.5 text-left hover:bg-slate-100 dark:hover:bg-neutral-800", onClick: () => { setTarget({ name: c.name, spectral: c.spectral, source: "library" }); setLibQuery(""); } },
         sw(c.hex || mlHex(c.spectral), "w-5 h-5"), h("span", { className: "text-[12px] truncate" }, c.name), c.material && h("span", { className: "ml-auto text-[10px] text-slate-400" }, c.material)))),
     h("div", { className: "flex flex-wrap gap-2" },
+      inHand && mlOk(inHand.spectral) && h("button", { className: btn, onClick: () => setTarget({ name: inHand.name || "Colour in hand", spectral: inHand.spectral.map(Number), source: "in-hand" }) }, "Use colour in hand"),
       h("button", { className: btn, disabled: !latest, onClick: () => setTarget({ name: readingName(latest), spectral: latest.spectral.slice(), source: "scan" }) }, "Use latest scan"),
       spectro.conn === "connected" && h("button", { className: btn, disabled: spectro.busy, onClick: async () => { const r = await spectroStore.measure({ shop: true, quiet: true }); if (r && mlOk(r.spectral)) setTarget({ name: readingName(r), spectral: r.spectral.slice(), source: "scan" }); } }, spectro.busy ? "Measuring…" : "Measure target"),
     ),
@@ -20368,7 +20376,7 @@ const ViewMixLab = ({ colorData }) => {
   const results = h("div", { className: "space-y-4" },
     h("div", { className: card },
       h("div", { className: "flex items-center gap-3" },
-        h("button", { className: `${btnOn} h-10 px-5 text-[13px]`, disabled: !target || !scans.length || busy > 0, onClick: run }, busy > 0 ? `Solving… ${Math.round(busy * 100)} %` : "Solve formula"),
+        h("button", { className: `${btnOn} h-10 px-5 text-[13px] whitespace-nowrap shrink-0`, disabled: !target || !scans.length || busy > 0, onClick: run }, busy > 0 ? `Solving… ${Math.round(busy * 100)} %` : "Solve formula"),
         h("div", { className: small }, !target ? "Choose a target first." : `${colourants.filter((c) => c.enabled).length} colourants, up to ${opts.maxColourants} per formula, over ${subScans.length ? `${subScans.length} substrate scan(s)` : preset?.name}.`)),
       msg && h("div", { className: "text-[12px] text-amber-700 dark:text-amber-400" }, msg)),
     r && h("div", { className: card },
@@ -20418,6 +20426,11 @@ const ViewMixLab = ({ colorData }) => {
       h("p", null, "For production accuracy: scan the real board in several spots, and calibrate your own colourants from drawdowns. The generic curves are only illustrative.")),
   );
 
+  // in the side panel: one column, the answer right after what it needs
+  if (compact)
+    return h("div", { className: "flex flex-col gap-3", "data-mixlab": "" },
+      h("div", { className: small }, "Work out the colourants to put on a substrate (wood, primed MDF) to reach a target colour."),
+      targetCard, substrateCard, results, systemCard, colourantCard);
   return h("div", { className: "w-full h-full overflow-y-auto" },
     h("div", { className: "max-w-6xl mx-auto p-3 md:p-6 grid gap-4 md:grid-cols-[minmax(320px,400px)_1fr] pb-28" },
       h("div", { className: "space-y-4" },
@@ -20437,8 +20450,6 @@ const DESTINATIONS = [
   { id: "catalog", label: "Catalog", tabs: ["pins"] },
   // The adjective × noun grid gave way to free anchor points.
   { id: "names", label: "Anchors", tabs: ["anchors", "groups"] },
-  // Stain & Paint Lab: Kubelka-Munk formulation over a scanned substrate.
-  { id: "lab", label: "Lab", tabs: ["lab"] },
 ];
 const destForTab = (tabId) =>
   DESTINATIONS.find((d) => d.tabs.indexOf(tabId) !== -1) || DESTINATIONS[0];
@@ -29090,6 +29101,11 @@ const AppUI = ({
   // On a phone the sidebar took a fixed 45vh whether or not you were using it,
   // leaving the view you navigated to squeezed into what was left.
   const [mobilePanelsOpen, setMobilePanelsOpen] = useState(false);
+  useEffect(() => {
+    const on = () => setMobilePanelsOpen(true);
+    window.addEventListener("csam-open-sheet", on);
+    return () => window.removeEventListener("csam-open-sheet", on);
+  }, []);
   const [headerExpanded, setHeaderExpanded] = useState(false);
   // the main swatch as a 3D sample
   const [sw3d, setSw3d] = useSwatch3d();
@@ -29152,7 +29168,6 @@ const AppUI = ({
     match: "list",
     catalog: "bookmark",
     names: "anchor",
-    lab: "flask-conical",
   };
   // Destinations render twice from one definition: a rail beside the content on
   // desktop, a thumb-height bar at the bottom on phones.
@@ -30747,6 +30762,16 @@ const AppUI = ({
             ),
             React.createElement(
               CollapsiblePanel,
+              { title: "Stain & Paint Lab", icon: "flask-conical", defaultOpen: false },
+              React.createElement(ViewMixLab, {
+                colorData, compact: true,
+                inHand: crosshair && (crosshair.activeSpectral || crosshair.temporarySpectral)
+                  ? { name: activeName || "Colour in hand", spectral: crosshair.activeSpectral || crosshair.temporarySpectral }
+                  : null,
+              }),
+            ),
+            React.createElement(
+              CollapsiblePanel,
               {
                 title: "Delta E Comparisons",
                 icon: "git-compare",
@@ -31464,7 +31489,6 @@ const AppUI = ({
               "absolute inset-0 md:inset-4 md:rounded-xl md:border border-slate-200 dark:border-neutral-800 bg-white dark:bg-neutral-900 overflow-hidden md:shadow-sm flex flex-col",
           },
           (() => {
-            if (activeTab === "lab") return null; // the Lab has its own controls
             const isExplore = ["top", "chroma", "slice", "3d"].includes(activeTab);
             const isDb = activeTab === "db";
             const listTab = isDb || activeTab === "pins" || activeTab === "anchors";
@@ -31616,8 +31640,6 @@ const AppUI = ({
                   setTemporarySpectral(null);
                 },
               })),
-            activeTab === "lab" &&
-              React.createElement(ViewMixLab, { colorData }),
             activeTab === "groups" &&
               React.createElement(ViewGroups, {
                 settings: groupSettings,
