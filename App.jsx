@@ -7516,7 +7516,19 @@ const FILTER_FIELDS = [
   { id: "tactileTexture", label: "Tactile texture", type: "select", get: (it) => it.tactileTexture || "" },
   { id: "tag", label: "Tag", type: "select", multi: true, get: (it) => (it.tags || []).join(", ") },
   { id: "notes", label: "Notes", type: "text", get: (it) => it.notes || "" },
-  { id: "pinNamed", label: "Names catalog pins", type: "boolean", get: (it, ctx) => !!(ctx && ctx.savedColors && anchorPinCount(it.id, ctx.savedColors) > 0) },
+  // An anchor: it names catalog pins. Any other colour: its anchor (the
+  // nearest) does. (It used to look the colour's own id up as an anchor, so
+  // outside the Anchors tab nothing ever passed.)
+  { id: "pinNamed", label: "Anchor names catalog pins", type: "boolean", get: (it, ctx) => {
+    const sc = ctx && ctx.savedColors;
+    if (!sc) return false;
+    const own = sc[it.id];
+    if (it.type === "anchor" || (own && (own.type === "nounColumn" || own.type === "anchor"))) return anchorPinCount(it.id, sc) > 0;
+    const an = findNearestAnchor(Number(it.L), Number(it.C), Number(it.H) || 0, sc);
+    return !!an && anchorPinCount(an.id, sc) > 0;
+  } },
+  // a commercial colour a Catalog pin is made from (a pin always is one)
+  { id: "pinned", label: "In the catalog", type: "boolean", get: (it) => it.type === "pin" || (hasCommercialRef(it) && colourLinks.sami.has(`${it.brand}#${Number(it.originalIndex)}`)) },
   { id: "noun", label: "Anchor", type: "text", get: (it, ctx) => (ctx ? nounNameOf(it, ctx) : "") },
   { id: "L", label: "Lightness", type: "number", get: (it) => it.L },
   { id: "C", label: "Chroma", type: "number", get: (it) => it.C },
@@ -9327,22 +9339,24 @@ const VIEW_FIELD_DEFS = {
   notes: { label: "Notes" },
   nearest: { label: "Nearest anchor" },
   cursorDE: { label: "ΔE to cursor" },
-  // the two ends of a Catalog pin: the commercial colour it's made from, and
-  // the SAMI name it carries (the pin's name, from its anchor)
+  // the commercial colour a Catalog pin is made from, and the anchor that
+  // names a colour (its pin's name when it's in the catalog)
   commercial: { label: "Commercial colour" },
-  sami: { label: "SAMI name" },
+  sami: { label: "Anchor" },
 };
 // Links between Catalog pins and the commercial colours they're made from,
 // both ways. The App refreshes them whenever pins, names or the library change.
-const colourLinks = { cd: null, sami: new Map(), byAnchor: new Map(), byName: new Map() };
+const colourLinks = { cd: null, sami: new Map(), byAnchor: new Map(), byName: new Map(), saved: null, names: null };
 const commercialLabelOf = (brand, idx) => {
   const c = colourLinks.cd && colourLinks.cd[brand] && colourLinks.cd[brand][idx];
   return c ? `${getBrandDisplayName(brand)} ${c.name || ""}`.trim() : "";
 };
-const setColourLinks = (pins, colorData) => {
+const setColourLinks = (pins, colorData, savedColors, names) => {
   const sami = new Map(), byAnchor = new Map(), byName = new Map();
   const add = (m, k, v) => { if (!k || !v) return; if (!m.has(k)) m.set(k, new Set()); m.get(k).add(v); };
   colourLinks.cd = colorData || null;
+  colourLinks.saved = savedColors || null;
+  colourLinks.names = names || null;
   pins.forEach(({ sc, name }) => {
     if (!sc.brand || sc.originalIndex === undefined || sc.originalIndex === null || sc.originalIndex === "") return;
     const idx = Number(sc.originalIndex), label = commercialLabelOf(sc.brand, idx);
@@ -9363,11 +9377,18 @@ const linkedCommercialOf = (it) => {
   }
   return it.type === "pin" && hasCommercialRef(it) ? commercialLabelOf(it.brand, Number(it.originalIndex)) : "";
 };
-// a commercial colour: the SAMI name(s) of the pins made from it
+// a commercial colour's anchor: the name of the pins made from it when it's
+// in the catalog, otherwise the nearest anchor's name
 const linkedSamiOf = (it) => {
-  if (!it || it.type === "pin" || it.type === "anchor" || !hasCommercialRef(it)) return "";
-  const s = colourLinks.sami.get(`${it.brand}#${Number(it.originalIndex)}`);
-  return s ? [...s].join(", ") : "";
+  if (!it || it.type === "pin" || it.type === "anchor") return "";
+  if (hasCommercialRef(it)) {
+    const s = colourLinks.sami.get(`${it.brand}#${Number(it.originalIndex)}`);
+    if (s && s.size) return [...s].join(", ");
+  }
+  const L = Number(it.L), C = Number(it.C);
+  if (!colourLinks.saved || !isFinite(L) || !isFinite(C)) return "";
+  const an = findNearestAnchor(L, C, Number(it.H) || 0, colourLinks.saved);
+  return an ? cleanName(anchorNameOf(an, colourLinks.names)).toUpperCase() : "";
 };
 // A colour's sRGB hex, whatever form its display colour is stored in.
 const itemHexOf = (it) => {
@@ -23049,12 +23070,12 @@ const App = () => {
   // same update as the data, so the new data is never read against the old memory.
   const tagLinkRef = useRef({ gen: -1, map: new Map() });
   // Pins and the commercial colours they're made from, both ways, for the
-  // "Commercial colour" and "SAMI name" fields. Refreshed during this render,
+  // "Commercial colour" and "Anchor" fields. Refreshed during this render,
   // before any view reads it.
   useMemo(() => {
     const pins = Object.values(savedColors || {}).filter((sc) => sc && sc.type === "pin")
       .map((sc) => ({ sc, name: String(getInheritedPinNames(sc, savedColors, names).displayName || "").trim() }));
-    setColourLinks(pins, colorData);
+    setColourLinks(pins, colorData, savedColors, names);
   }, [savedColors, names, colorData]);
   useEffect(() => {
     if (!colorData || !savedColors) return;
@@ -27978,7 +27999,7 @@ const ViewDatabase = ({
                     { className: "p-2 font-medium" },
                     item.displayName,
                     fvTable.on("sami") && linkedSamiOf(item) &&
-                      React.createElement("div", { className: "text-[9px] font-black uppercase tracking-widest text-sky-600 dark:text-sky-400", title: "SAMI name" }, linkedSamiOf(item)),
+                      React.createElement("div", { className: "text-[9px] font-black uppercase tracking-widest text-sky-600 dark:text-sky-400", title: "Anchor" }, linkedSamiOf(item)),
                   ),
                   React.createElement(
                     "td",
@@ -28339,7 +28360,7 @@ const ViewDatabase = ({
                 fv.on("sami") && linkedSamiOf(item) &&
                   React.createElement(
                     "span",
-                    { className: "w-full font-black uppercase tracking-widest text-sky-600 dark:text-sky-400 truncate", style: { fontSize: `${Math.max(8, 5.2 * swatchZoom)}px` }, title: `SAMI name: ${linkedSamiOf(item)}` },
+                    { className: "w-full font-black uppercase tracking-widest text-sky-600 dark:text-sky-400 truncate", style: { fontSize: `${Math.max(8, 5.2 * swatchZoom)}px` }, title: `Anchor: ${linkedSamiOf(item)}` },
                     linkedSamiOf(item),
                   ),
                 false && fv.on("deltaE") && item._d !== void 0 &&
