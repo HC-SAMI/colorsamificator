@@ -6454,7 +6454,7 @@ const AnchorPhoneSheet = ({ r, act, confirming, onClose }) => {
 
 // One table row. Memoised: a row re-renders only when its own data, selection,
 // confirm state or distance to the cursor changes.
-const AnchorRow = React.memo(({ r, isHere, checked, confirming, autoFocus, deCursor, act }) =>
+const AnchorRow = React.memo(({ r, isHere, checked, confirming, autoFocus, deCursor, act, commercial }) =>
   React.createElement(
     "tr",
     {
@@ -6544,6 +6544,11 @@ const AnchorRow = React.memo(({ r, isHere, checked, confirming, autoFocus, deCur
       "td",
       { className: "px-2 py-1 text-right text-[10px] font-mono tabular-nums text-slate-500" },
       deCursor,
+    ),
+    React.createElement(
+      "td",
+      { className: "px-2 py-1 text-[10px] text-slate-600 dark:text-neutral-300 max-w-[18rem] truncate", title: commercial || "" },
+      commercial || "",
     ),
     React.createElement(
       "td",
@@ -7050,7 +7055,7 @@ const ViewAnchors = ({
   const grp = useGrouping("anchors", shown);
   const flat = grp.rows;
   const rowCount = flat ? flat.length : shown.length;
-  useColumnFieldCss("anchors-table", { L: 4, C: 5, H: 6, nearest: 7, cursorDE: 8 }, useViewFields("anchors", "table"));
+  useColumnFieldCss("anchors-table", { L: 4, C: 5, H: 6, nearest: 7, cursorDE: 8, commercial: 9 }, useViewFields("anchors", "table"));
 
   const closePairs = useMemo(() => rows.filter((r) => r.nnDE < ANCHOR_CLOSE_DE).length, [rows]);
   const unnamed = useMemo(() => rows.filter((r) => !r.name).length, [rows]);
@@ -7326,6 +7331,7 @@ const ViewAnchors = ({
                 sortHeader("H", "H °", true),
                 sortHeader("nn", "Nearest anchor"),
                 sortHeader("cursor", "ΔE cursor", true),
+                React.createElement("th", { className: th }, "Commercial colours"),
                 React.createElement("th", { className: th + " text-right" }, ""),
               ),
             ),
@@ -7334,7 +7340,7 @@ const ViewAnchors = ({
               null,
               first > 0 && React.createElement("tr", { key: "pad-top", "aria-hidden": true, style: { height: first * ANCHOR_ROW_H } }),
               (flat ? flat.slice(first, last) : shown.slice(first, last).map((it) => ({ it }))).map((e) => {
-                if (e.h) return grp.header(e, { colSpan: 9, rowHeight: ANCHOR_ROW_H });
+                if (e.h) return grp.header(e, { colSpan: 10, rowHeight: ANCHOR_ROW_H });
                 const r = e.it;
                 return React.createElement(AnchorRow, {
                   key: r.id, r, act,
@@ -7343,6 +7349,7 @@ const ViewAnchors = ({
                   confirming: confirm === r.id,
                   autoFocus: focusId === r.id,
                   deCursor: anchorRowDE(r, cursor).toFixed(1),
+                  commercial: linkedCommercialOf({ type: "anchor", id: r.id, displayName: r.name }),
                 });
               }),
               last < rowCount && React.createElement("tr", { key: "pad-bottom", "aria-hidden": true, style: { height: (rowCount - last) * ANCHOR_ROW_H } }),
@@ -9320,6 +9327,47 @@ const VIEW_FIELD_DEFS = {
   notes: { label: "Notes" },
   nearest: { label: "Nearest anchor" },
   cursorDE: { label: "ΔE to cursor" },
+  // the two ends of a Catalog pin: the commercial colour it's made from, and
+  // the SAMI name it carries (the pin's name, from its anchor)
+  commercial: { label: "Commercial colour" },
+  sami: { label: "SAMI name" },
+};
+// Links between Catalog pins and the commercial colours they're made from,
+// both ways. The App refreshes them whenever pins, names or the library change.
+const colourLinks = { cd: null, sami: new Map(), byAnchor: new Map(), byName: new Map() };
+const commercialLabelOf = (brand, idx) => {
+  const c = colourLinks.cd && colourLinks.cd[brand] && colourLinks.cd[brand][idx];
+  return c ? `${getBrandDisplayName(brand)} ${c.name || ""}`.trim() : "";
+};
+const setColourLinks = (pins, colorData) => {
+  const sami = new Map(), byAnchor = new Map(), byName = new Map();
+  const add = (m, k, v) => { if (!k || !v) return; if (!m.has(k)) m.set(k, new Set()); m.get(k).add(v); };
+  colourLinks.cd = colorData || null;
+  pins.forEach(({ sc, name }) => {
+    if (!sc.brand || sc.originalIndex === undefined || sc.originalIndex === null || sc.originalIndex === "") return;
+    const idx = Number(sc.originalIndex), label = commercialLabelOf(sc.brand, idx);
+    if (!label) return;
+    add(sami, `${sc.brand}#${idx}`, name);
+    add(byAnchor, sc.anchorId, label);
+    add(byName, name, label);
+  });
+  colourLinks.sami = sami; colourLinks.byAnchor = byAnchor; colourLinks.byName = byName;
+};
+const hasCommercialRef = (it) => it && it.brand && it.originalIndex !== undefined && it.originalIndex !== null && it.originalIndex !== "";
+// a pin: its commercial colour; an anchor: every commercial colour its pins are made from
+const linkedCommercialOf = (it) => {
+  if (!it) return "";
+  if (it.type === "anchor") {
+    const all = new Set([...(colourLinks.byAnchor.get(it.id) || []), ...(colourLinks.byName.get(String(it.displayName || it.name || "").toUpperCase()) || [])]);
+    return [...all].join(", ");
+  }
+  return it.type === "pin" && hasCommercialRef(it) ? commercialLabelOf(it.brand, Number(it.originalIndex)) : "";
+};
+// a commercial colour: the SAMI name(s) of the pins made from it
+const linkedSamiOf = (it) => {
+  if (!it || it.type === "pin" || it.type === "anchor" || !hasCommercialRef(it)) return "";
+  const s = colourLinks.sami.get(`${it.brand}#${Number(it.originalIndex)}`);
+  return s ? [...s].join(", ") : "";
 };
 // A colour's sRGB hex, whatever form its display colour is stored in.
 const itemHexOf = (it) => {
@@ -9329,18 +9377,18 @@ const itemHexOf = (it) => {
 const SPEC_FIELD_IDS = ["material", "sheen", "visualTexture", "tactileTexture", "doorProfile"];
 const COLOUR_FIELD_IDS = ["L", "C", "H", "hex", "colorGroup"];
 const VIEW_FIELD_SETS = {
-  "pins:gallery": { avail: ["name", "deltaE", "mi", "code", ...COLOUR_FIELD_IDS, ...SPEC_FIELD_IDS, "tags", "notes"], on: ["name", "code", ...SPEC_FIELD_IDS, "tags", "notes"] },
-  "pins:table": { avail: ["code", ...COLOUR_FIELD_IDS, ...SPEC_FIELD_IDS, "tags", "notes"], on: ["code", "L", "C", "H", ...SPEC_FIELD_IDS, "tags", "notes"] },
-  "pins:matrix": { avail: ["name", "deltaE", "mi", "code", ...COLOUR_FIELD_IDS, ...SPEC_FIELD_IDS, "tags", "notes"], on: ["name", "notes"] },
-  "db:gallery": { avail: ["name", "deltaE", "mi", "code", "brand", ...COLOUR_FIELD_IDS, ...SPEC_FIELD_IDS, "tags", "notes"], on: ["name", "deltaE", "code", "brand", "notes"] },
+  "pins:gallery": { avail: ["name", "commercial", "deltaE", "mi", "code", ...COLOUR_FIELD_IDS, ...SPEC_FIELD_IDS, "tags", "notes"], on: ["name", "code", ...SPEC_FIELD_IDS, "tags", "notes"] },
+  "pins:table": { avail: ["commercial", "code", ...COLOUR_FIELD_IDS, ...SPEC_FIELD_IDS, "tags", "notes"], on: ["code", "L", "C", "H", ...SPEC_FIELD_IDS, "tags", "notes"] },
+  "pins:matrix": { avail: ["name", "commercial", "deltaE", "mi", "code", ...COLOUR_FIELD_IDS, ...SPEC_FIELD_IDS, "tags", "notes"], on: ["name", "notes"] },
+  "db:gallery": { avail: ["name", "sami", "deltaE", "mi", "code", "brand", ...COLOUR_FIELD_IDS, ...SPEC_FIELD_IDS, "tags", "notes"], on: ["name", "deltaE", "code", "brand", "notes"] },
   "db:table": {
-    avail: ["brand", "sheen", "doorProfile", "visualTexture", "tactileTexture", "material", "code", "deltaE", "L", "C", "H", "tags", "notes"],
+    avail: ["sami", "brand", "sheen", "doorProfile", "visualTexture", "tactileTexture", "material", "code", "deltaE", "L", "C", "H", "tags", "notes"],
     on: ["brand", "sheen", "doorProfile", "visualTexture", "tactileTexture", "material", "code", "deltaE", "L", "C", "H", "notes"],
   },
-  "db:matrix": { avail: ["name", "deltaE", "mi", "code", "brand", ...COLOUR_FIELD_IDS, ...SPEC_FIELD_IDS, "tags", "notes"], on: ["name", "notes"] },
-  "anchors:gallery": { avail: ["name", ...COLOUR_FIELD_IDS], on: ["name"] },
-  "anchors:matrix": { avail: ["name", ...COLOUR_FIELD_IDS], on: ["name"] },
-  "anchors:table": { avail: ["L", "C", "H", "nearest", "cursorDE"], on: ["L", "C", "H", "nearest", "cursorDE"] },
+  "db:matrix": { avail: ["name", "sami", "deltaE", "mi", "code", "brand", ...COLOUR_FIELD_IDS, ...SPEC_FIELD_IDS, "tags", "notes"], on: ["name", "notes"] },
+  "anchors:gallery": { avail: ["name", "commercial", ...COLOUR_FIELD_IDS], on: ["name"] },
+  "anchors:matrix": { avail: ["name", "commercial", ...COLOUR_FIELD_IDS], on: ["name"] },
+  "anchors:table": { avail: ["L", "C", "H", "nearest", "cursorDE", "commercial"], on: ["L", "C", "H", "nearest", "cursorDE"] },
 };
 const VIEW_FIELD_FALLBACK = { avail: Object.keys(VIEW_FIELD_DEFS), on: ["name", "code", ...SPEC_FIELD_IDS, "tags", "notes"] };
 const viewFieldSet = (scope, layout) => VIEW_FIELD_SETS[`${scope}:${layout}`] || VIEW_FIELD_FALLBACK;
@@ -9422,6 +9470,8 @@ const SwatchMetaLines = ({ item, fv, ids, zoom = 1 }) => {
             )
           : line(id, item.erpCode, "font-mono text-slate-500 dark:text-neutral-400"),
       );
+    else if (id === "commercial") { const t = linkedCommercialOf(item); if (t) out.push(line(id, t, "font-semibold text-slate-600 dark:text-neutral-300")); }
+    else if (id === "sami") { const t = linkedSamiOf(item); if (t) out.push(line(id, t, "font-black uppercase tracking-widest text-sky-600 dark:text-sky-400")); }
     else if (id === "brand" && item.brand) out.push(line(id, getBrandDisplayName(item.brand), "font-bold uppercase tracking-widest text-slate-400"));
     else if (id === "deltaE" && typeof item._d === "number") {
       out.push(line(id, `ΔE ${item._d.toFixed(2)}`, "font-bold text-emerald-600 dark:text-emerald-400"));
@@ -9470,7 +9520,7 @@ const SwatchMetaLines = ({ item, fv, ids, zoom = 1 }) => {
   });
   return out.length ? React.createElement("div", { className: "w-full flex flex-col items-center gap-[1px] leading-tight" }, out) : null;
 };
-const MATRIX_META_IDS = ["code", "brand", "deltaE", "L", "C", "H", "hex", "colorGroup", ...SPEC_FIELD_IDS, "tags", "notes"];
+const MATRIX_META_IDS = ["commercial", "sami", "code", "brand", "deltaE", "L", "C", "H", "hex", "colorGroup", ...SPEC_FIELD_IDS, "tags", "notes"];
 
 // ── toolbar menu ──
 const FieldsMenu = ({ scope, layout }) => {
@@ -14961,7 +15011,14 @@ const CatalogByColour = ({ items, selectedIds, setSelectedIds, onPick, onSet, on
                     { type: "button", onClick: () => { setEditId(it.id); onPick(it); }, title: "Edit this finish", className: "flex-1 min-w-0 flex items-center gap-2 text-left py-1" },
                     React.createElement("span", { className: "text-slate-600 dark:text-neutral-300" }, React.createElement(ProfileGlyph, { code: it.doorProfile })),
                     React.createElement("span", { className: "font-bold w-14 shrink-0 text-slate-800 dark:text-neutral-100" }, specWord(it.doorProfile) || "—"),
-                    React.createElement("span", { className: "min-w-0 line-clamp-2 text-slate-600 dark:text-neutral-300 text-[12px] sm:text-[13px] leading-snug" }, words.join(" · ") || "No finish set"),
+                    React.createElement(
+                      "span",
+                      { className: "min-w-0 flex flex-col" },
+                      React.createElement("span", { className: "min-w-0 line-clamp-2 text-slate-600 dark:text-neutral-300 text-[12px] sm:text-[13px] leading-snug" }, words.join(" · ") || "No finish set"),
+                      // the commercial colour this finish is made from (Fields → Commercial colour)
+                      fv && fv.on("commercial") && linkedCommercialOf(it) &&
+                        React.createElement("span", { className: "min-w-0 truncate text-[11px] font-semibold text-sky-700 dark:text-sky-400", title: `Made from ${linkedCommercialOf(it)}` }, linkedCommercialOf(it)),
+                    ),
                   ),
                   React.createElement(
                     "span",
@@ -17139,7 +17196,7 @@ ${item.erpCode}`,
                   )
                 : item.erpCode,
             ),
-            React.createElement(SwatchMetaLines, { item, fv, ids: ["brand", "deltaE", "L", "C", "H", "hex", "colorGroup"], zoom: swatchZoom }),
+            React.createElement(SwatchMetaLines, { item, fv, ids: ["commercial", "brand", "deltaE", "L", "C", "H", "hex", "colorGroup"], zoom: swatchZoom }),
             // Catalog reads like the printed Avery labels: the spec line under
             // each swatch, in the same order as the label.
             showSpecs &&
@@ -17958,6 +18015,8 @@ const ViewPinsInner = ({
                 },
                 item.displayName,
               ),
+              fvT.on("commercial") && linkedCommercialOf(item) &&
+                React.createElement("div", { className: "text-[10px] font-semibold text-slate-600 dark:text-neutral-300 truncate", title: linkedCommercialOf(item) }, linkedCommercialOf(item)),
               (fvT.on("hex") || fvT.on("colorGroup")) &&
                 React.createElement(
                   "div",
@@ -22989,6 +23048,14 @@ const App = () => {
   // for data generation `gen`. Loading or replacing data bumps tagGen in the
   // same update as the data, so the new data is never read against the old memory.
   const tagLinkRef = useRef({ gen: -1, map: new Map() });
+  // Pins and the commercial colours they're made from, both ways, for the
+  // "Commercial colour" and "SAMI name" fields. Refreshed during this render,
+  // before any view reads it.
+  useMemo(() => {
+    const pins = Object.values(savedColors || {}).filter((sc) => sc && sc.type === "pin")
+      .map((sc) => ({ sc, name: String(getInheritedPinNames(sc, savedColors, names).displayName || "").trim() }));
+    setColourLinks(pins, colorData);
+  }, [savedColors, names, colorData]);
   useEffect(() => {
     if (!colorData || !savedColors) return;
     const lc = (t) => String(t).toLowerCase().trim();
@@ -27910,6 +27977,8 @@ const ViewDatabase = ({
                     "td",
                     { className: "p-2 font-medium" },
                     item.displayName,
+                    fvTable.on("sami") && linkedSamiOf(item) &&
+                      React.createElement("div", { className: "text-[9px] font-black uppercase tracking-widest text-sky-600 dark:text-sky-400", title: "SAMI name" }, linkedSamiOf(item)),
                   ),
                   React.createElement(
                     "td",
@@ -28266,6 +28335,12 @@ const ViewDatabase = ({
                     "span",
                     { className: "w-full font-semibold text-slate-900 dark:text-neutral-100 leading-tight line-clamp-2 break-words", style: { fontSize: `${Math.max(9, 6.4 * swatchZoom)}px` }, title: item.displayName },
                     item.displayName,
+                  ),
+                fv.on("sami") && linkedSamiOf(item) &&
+                  React.createElement(
+                    "span",
+                    { className: "w-full font-black uppercase tracking-widest text-sky-600 dark:text-sky-400 truncate", style: { fontSize: `${Math.max(8, 5.2 * swatchZoom)}px` }, title: `SAMI name: ${linkedSamiOf(item)}` },
+                    linkedSamiOf(item),
                   ),
                 false && fv.on("deltaE") && item._d !== void 0 &&
                   React.createElement(
