@@ -8223,7 +8223,7 @@ const FilterChips = ({ chips, onClearAll }) => {
 // strength it replaced the swatch — wood decors photograph much darker than
 // their anchor colour, so the tile read wrong. Keep it faint enough that the
 // swatch still shows its true colour.
-const SWATCH_PHOTO_OPACITY = 0.38;
+const SWATCH_PHOTO_OPACITY = 0.55;
 
 const SWATCH_HATCH_VISUALS = ["V2", "V3", "V4"]; // grained; V1 and V5 stay plain
 // A grained *feel* earns the hatch too: T3 linear grain, T4 embossed-in-register.
